@@ -136,6 +136,170 @@ export function cfg(env) {
   };
 }
 
+const PERMANENT_ERROR_CODES = new Set(["invalid_payload", "chat_not_found", "bot_blocked"]);
+
+export function parseQueueKey(key) {
+  if (typeof key === "number") {
+    return Number.isSafeInteger(key) && key > 0 ? key : null;
+  }
+  if (typeof key !== "string") return null;
+  const match = /^(?:u:)?([1-9]\d*)$/.exec(key);
+  if (!match) return null;
+  const id = Number(match[1]);
+  return Number.isSafeInteger(id) ? id : null;
+}
+
+export function nextBackoffIso(attempts, nowMs = Date.now()) {
+  const n = Number.isFinite(Number(attempts)) && Number(attempts) >= 1 ? Math.floor(Number(attempts)) : 1;
+  const base = Math.min(3600, 30 * 2 ** (n - 1));
+  const seconds = Math.min(3600, base * (0.5 + Math.random()));
+  return new Date(nowMs + seconds * 1000).toISOString();
+}
+
+function parseJsonOrNull(raw) {
+  if (typeof raw !== "string" || raw.length === 0) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function leaseExpiredError(nowIso) {
+  return { code: "lease_expired", message: "Claim lease expired", retryable: true, at: nowIso };
+}
+
+function apiError(status, code, message) {
+  return Response.json(
+    { schema_version: API_SCHEMA_VERSION, ok: false, error: { code, message } },
+    { status }
+  );
+}
+
+async function readJsonObjectBody(req) {
+  const text = await req.text().catch(() => "");
+  if (!text.trim()) return { ok: true, body: {} };
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return { ok: false };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return { ok: false };
+  return { ok: true, body: parsed };
+}
+
+export async function reapExpiredQueueLeases(env, nowIso = new Date().toISOString()) {
+  const { maxAttempts } = cfg(env);
+  const nowMs = Date.parse(nowIso);
+  const fallbackNowMs = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const { results } = await env.DB.prepare(
+    `SELECT update_id, attempts, last_error, claim_token FROM queue
+     WHERE status = 'claimed' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?`
+  ).bind(nowIso).all();
+  if (!results || results.length === 0) return 0;
+  const statements = [];
+  for (const row of results) {
+    const storedError = parseJsonOrNull(row.last_error);
+    const permanent = Boolean(storedError && PERMANENT_ERROR_CODES.has(storedError.code));
+    if (row.attempts >= maxAttempts || permanent) {
+      // Dead rows keep their claim token and prior error for diagnostics/retention.
+      statements.push(env.DB.prepare(
+        `UPDATE queue
+         SET status = 'dead', dead_at = ?, lease_expires_at = NULL, next_attempt_at = NULL
+         WHERE update_id = ? AND status = 'claimed' AND claim_token IS ?`
+      ).bind(nowIso, row.update_id, row.claim_token));
+    } else {
+      statements.push(env.DB.prepare(
+        `UPDATE queue
+         SET status = 'pending', next_attempt_at = ?, last_error = ?, lease_expires_at = NULL, claim_token = NULL
+         WHERE update_id = ? AND status = 'claimed' AND claim_token IS ?`
+      ).bind(
+        nextBackoffIso(row.attempts, fallbackNowMs),
+        JSON.stringify(leaseExpiredError(nowIso)),
+        row.update_id,
+        row.claim_token
+      ));
+    }
+  }
+  const batchResults = await env.DB.batch(statements);
+  return batchResults.reduce((sum, r) => sum + (r?.meta?.changes ?? 0), 0);
+}
+
+// Atomic claim: one conditional UPDATE ... RETURNING so concurrent claims cannot share a row.
+// Task 5 pause support layers `extraWhere`/`extraParams` (owner private /resume|/status) onto the subquery.
+export async function claimQueueRows(env, { limit, nowIso, claimToken, leaseExpiresAt, maxAttempts, extraWhere = "", extraParams = [] }) {
+  const { results } = await env.DB.prepare(
+    `UPDATE queue
+     SET status = 'claimed', claim_token = ?, claimed_at = ?, lease_expires_at = ?,
+         attempts = attempts + 1, next_attempt_at = NULL
+     WHERE update_id IN (
+       SELECT update_id FROM queue
+       WHERE status = 'pending' AND attempts < ?
+         AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+         ${extraWhere}
+       ORDER BY update_id ASC
+       LIMIT ?
+     )
+     RETURNING update_id, payload, ack_message_id, received_at, status, attempts, claimed_at, lease_expires_at`
+  ).bind(claimToken, nowIso, leaseExpiresAt, maxAttempts, nowIso, ...extraParams, limit).all();
+  return (results ?? []).slice().sort((a, b) => a.update_id - b.update_id);
+}
+
+function buildQueueKeyEntries(keys) {
+  const parsed = keys.map(raw => {
+    const id = parseQueueKey(raw);
+    return { key: raw, id, valid: typeof raw === "string" && id !== null };
+  });
+  const idCounts = new Map();
+  for (const entry of parsed) {
+    if (entry.valid) idCounts.set(entry.id, (idCounts.get(entry.id) ?? 0) + 1);
+  }
+  return parsed.map(entry => {
+    if (!entry.valid || idCounts.get(entry.id) > 1) {
+      return { key: entry.key, id: entry.id, valid: false, reason: "invalid_key" };
+    }
+    return { key: entry.key, id: entry.id, valid: true };
+  });
+}
+
+function validateKeyBatch(body) {
+  const keys = body?.keys;
+  if (!Array.isArray(keys) || keys.length < 1 || keys.length > 100) {
+    return { ok: false, code: "invalid_keys", message: "keys must be an array of 1-100 keys" };
+  }
+  if (typeof body.claim_token !== "string" || body.claim_token.length === 0) {
+    return { ok: false, code: "invalid_claim_token", message: "claim_token is required" };
+  }
+  return { ok: true, entries: buildQueueKeyEntries(keys), claimToken: body.claim_token };
+}
+
+function rejectedResult(key, reason, status) {
+  return { key, outcome: "rejected", reason, status: status ?? null };
+}
+
+function classifyUnchangedRow(row, claimToken) {
+  if (!row) return { outcome: "rejected", reason: "not_found", status: null };
+  if (row.status === "done") {
+    if (row.claim_token === claimToken) return { outcome: "already_done", status: "done" };
+    return { outcome: "rejected", reason: "wrong_lease", status: row.status };
+  }
+  if (row.status === "claimed") {
+    if (row.claim_token !== claimToken) return { outcome: "rejected", reason: "wrong_lease", status: row.status };
+    return { outcome: "rejected", reason: "invalid_transition", status: row.status };
+  }
+  return { outcome: "rejected", reason: "invalid_transition", status: row.status };
+}
+
+function classifyFailRow(row, claimToken) {
+  if (!row) return { outcome: "rejected", reason: "not_found", status: null };
+  if (row.status === "claimed" && row.claim_token !== claimToken) {
+    return { outcome: "rejected", reason: "wrong_lease", status: row.status };
+  }
+  return { outcome: "rejected", reason: "invalid_transition", status: row.status };
+}
+
 async function getSetting(env, key) {
   const row = await env.DB.prepare("SELECT value FROM settings WHERE key = ?").bind(key).first();
   return row ? row.value : null;
@@ -160,6 +324,7 @@ const QUEUE_COLUMN_DEFS = [
   ["next_attempt_at", "TEXT"],
   ["last_error", "TEXT"],
   ["acked_at", "TEXT"],
+  ["dead_at", "TEXT"],
   ["stale_notified_at", "TEXT"],
   ["dead_notified_at", "TEXT"],
   ["wake_at", "TEXT"],
@@ -190,7 +355,18 @@ export async function ensureSchema(env) {
   await env.DB.prepare(
     "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)"
   ).run();
-  if ((await getSetting(env, "db_schema_version")) === String(API_SCHEMA_VERSION)) return;
+  const markerRows = await env.DB.prepare(
+    "SELECT key, value FROM settings WHERE key IN ('db_schema_version', 'queue_dead_at_v1')"
+  ).all();
+  const markers = new Map((markerRows.results ?? []).map(r => [r.key, r.value]));
+  if (markers.get("db_schema_version") === String(API_SCHEMA_VERSION)) {
+    // v1.1 adds queue.dead_at; upgrade already-migrated v1 databases once.
+    if (markers.get("queue_dead_at_v1") !== "1") {
+      await addMissingColumns(env, "queue", [["dead_at", "TEXT"]]);
+      await setSetting(env, "queue_dead_at_v1", "1");
+    }
+    return;
+  }
 
   await env.DB.prepare(
     `CREATE TABLE IF NOT EXISTS queue (
@@ -206,6 +382,7 @@ export async function ensureSchema(env) {
       next_attempt_at TEXT,
       last_error TEXT,
       acked_at TEXT,
+      dead_at TEXT,
       stale_notified_at TEXT,
       dead_notified_at TEXT,
       wake_at TEXT,
@@ -287,6 +464,7 @@ export async function ensureSchema(env) {
   }
 
   await setSetting(env, "db_schema_version", String(API_SCHEMA_VERSION));
+  await setSetting(env, "queue_dead_at_v1", "1");
 }
 
 export default {
@@ -426,16 +604,266 @@ export default {
     }
     if (req.method === "GET" && url.pathname === "/queue") {
       await ensureSchema(env);
+      const includeDone = url.searchParams.get("include_done") === "1";
       const { results } = await env.DB.prepare(
-        "SELECT update_id, payload, ack_message_id, received_at FROM queue ORDER BY update_id ASC LIMIT 100"
+        `SELECT update_id, payload, ack_message_id, received_at, status, attempts,
+                claimed_at, lease_expires_at, next_attempt_at, last_error, acked_at, dead_at,
+                stale_notified_at, dead_notified_at
+         FROM queue
+         ${includeDone ? "" : "WHERE status != 'done'"}
+         ORDER BY update_id ASC LIMIT 100`
       ).all();
-      const items = results.map(r => ({
+      const items = (results ?? []).map(r => ({
         key: `u:${r.update_id}`,
-        update: JSON.parse(r.payload),
+        update_id: r.update_id,
+        update: parseJsonOrNull(r.payload),
         ack_message_id: r.ack_message_id,
         received_at: r.received_at,
+        status: r.status,
+        attempts: r.attempts,
+        claimed_at: r.claimed_at,
+        lease_expires_at: r.lease_expires_at,
+        next_attempt_at: r.next_attempt_at,
+        last_error: parseJsonOrNull(r.last_error),
+        acked_at: r.acked_at,
+        dead_at: r.dead_at,
+        stale_notified_at: r.stale_notified_at,
+        dead_notified_at: r.dead_notified_at,
       }));
-      return Response.json({ items });
+      return Response.json({ schema_version: API_SCHEMA_VERSION, ok: true, items });
+    }
+    if (req.method === "POST" && url.pathname === "/claim") {
+      await ensureSchema(env);
+      const parsedBody = await readJsonObjectBody(req);
+      if (!parsedBody.ok) return apiError(400, "invalid_body", "request body must be a JSON object");
+      const body = parsedBody.body;
+      let limit = 25;
+      if (body.limit !== undefined) {
+        if (!Number.isInteger(body.limit) || body.limit < 1 || body.limit > 100) {
+          return apiError(400, "invalid_limit", "limit must be an integer between 1 and 100");
+        }
+        limit = body.limit;
+      }
+      const { maxAttempts, claimLeaseSeconds } = cfg(env);
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      await reapExpiredQueueLeases(env, nowIso);
+      const claimToken = crypto.randomUUID();
+      const leaseExpiresAt = new Date(nowMs + claimLeaseSeconds * 1000).toISOString();
+      const rows = await claimQueueRows(env, {
+        limit, nowIso, claimToken, leaseExpiresAt, maxAttempts,
+      });
+      if (rows.length === 0) {
+        return Response.json({
+          schema_version: API_SCHEMA_VERSION,
+          claim_token: null,
+          lease_expires_at: null,
+          items: [],
+        });
+      }
+      const items = rows.map(r => ({
+        key: `u:${r.update_id}`,
+        update_id: r.update_id,
+        update: parseJsonOrNull(r.payload),
+        ack_message_id: r.ack_message_id,
+        received_at: r.received_at,
+        status: r.status,
+        attempts: r.attempts,
+        claimed_at: r.claimed_at,
+        lease_expires_at: r.lease_expires_at,
+      }));
+      return Response.json({
+        schema_version: API_SCHEMA_VERSION,
+        claim_token: claimToken,
+        lease_expires_at: leaseExpiresAt,
+        items,
+      });
+    }
+    if (req.method === "POST" && url.pathname === "/ack") {
+      await ensureSchema(env);
+      const parsedBody = await readJsonObjectBody(req);
+      if (!parsedBody.ok) return apiError(400, "invalid_body", "request body must be a JSON object");
+      const checked = validateKeyBatch(parsedBody.body);
+      if (!checked.ok) return apiError(400, checked.code, checked.message);
+      const { entries, claimToken } = checked;
+      const nowIso = new Date().toISOString();
+      const validIds = entries.filter(e => e.valid).map(e => e.id);
+      let ackedIds = new Set();
+      let rowsById = new Map();
+      if (validIds.length > 0) {
+        const placeholders = validIds.map(() => "?").join(", ");
+        const updated = await env.DB.prepare(
+          `UPDATE queue
+           SET status = 'done', acked_at = ?, lease_expires_at = NULL
+           WHERE update_id IN (${placeholders}) AND status = 'claimed' AND claim_token = ?
+           RETURNING update_id`
+        ).bind(nowIso, ...validIds, claimToken).all();
+        ackedIds = new Set((updated.results ?? []).map(r => r.update_id));
+        const selected = await env.DB.prepare(
+          `SELECT update_id, status, claim_token FROM queue WHERE update_id IN (${placeholders})`
+        ).bind(...validIds).all();
+        rowsById = new Map((selected.results ?? []).map(r => [r.update_id, r]));
+      }
+      const results = [];
+      for (const entry of entries) {
+        if (!entry.valid) {
+          results.push(rejectedResult(entry.key, entry.reason, null));
+          continue;
+        }
+        if (ackedIds.has(entry.id)) {
+          results.push({ key: entry.key, outcome: "acked", status: "done" });
+          continue;
+        }
+        const cls = classifyUnchangedRow(rowsById.get(entry.id), claimToken);
+        results.push(cls.outcome === "already_done"
+          ? { key: entry.key, outcome: "already_done", status: "done" }
+          : rejectedResult(entry.key, cls.reason, cls.status));
+      }
+      const acknowledged = results.filter(r => r.outcome === "acked").map(r => r.key);
+      const alreadyDone = results.filter(r => r.outcome === "already_done").map(r => r.key);
+      const rejected = results
+        .filter(r => r.outcome === "rejected")
+        .map(r => ({ key: r.key, reason: r.reason, status: r.status }));
+      return Response.json({
+        schema_version: API_SCHEMA_VERSION,
+        ok: true,
+        acknowledged,
+        already_done: alreadyDone,
+        rejected,
+        results,
+      });
+    }
+    if (req.method === "POST" && url.pathname === "/fail") {
+      await ensureSchema(env);
+      const parsedBody = await readJsonObjectBody(req);
+      if (!parsedBody.ok) return apiError(400, "invalid_body", "request body must be a JSON object");
+      const body = parsedBody.body;
+      const checked = validateKeyBatch(body);
+      if (!checked.ok) return apiError(400, checked.code, checked.message);
+      const err = body.error;
+      if (!err || typeof err !== "object" || Array.isArray(err)) {
+        return apiError(400, "invalid_error", "error object is required");
+      }
+      if (typeof err.code !== "string" || err.code.length === 0) {
+        return apiError(400, "invalid_error", "error.code must be a non-empty string");
+      }
+      if (typeof err.message !== "string") {
+        return apiError(400, "invalid_error", "error.message must be a string");
+      }
+      if (err.retry_after !== undefined &&
+          (typeof err.retry_after !== "number" || !Number.isFinite(err.retry_after) ||
+           err.retry_after < 0 || !Number.isFinite(new Date(Date.now() + err.retry_after * 1000).getTime()))) {
+        return apiError(400, "invalid_error", "error.retry_after must be a valid finite number of seconds");
+      }
+      if (err.retryable !== undefined && typeof err.retryable !== "boolean") {
+        return apiError(400, "invalid_error", "error.retryable must be a boolean");
+      }
+      const { entries, claimToken } = checked;
+      const { maxAttempts } = cfg(env);
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const permanent = PERMANENT_ERROR_CODES.has(err.code);
+      const retryAfter = err.retry_after === undefined ? null : err.retry_after;
+      const normalizedError = {
+        code: err.code,
+        message: err.message,
+        retryable: !permanent,
+        at: nowIso,
+      };
+      const normalizedErrorJson = JSON.stringify(normalizedError);
+      const validIds = entries.filter(e => e.valid).map(e => e.id);
+      let rowsById = new Map();
+      if (validIds.length > 0) {
+        const placeholders = validIds.map(() => "?").join(", ");
+        const selected = await env.DB.prepare(
+          `SELECT update_id, status, claim_token, attempts FROM queue WHERE update_id IN (${placeholders})`
+        ).bind(...validIds).all();
+        rowsById = new Map((selected.results ?? []).map(r => [r.update_id, r]));
+      }
+      const results = new Array(entries.length);
+      const plans = [];
+      for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i];
+        if (!entry.valid) {
+          results[i] = rejectedResult(entry.key, entry.reason, null);
+          continue;
+        }
+        const row = rowsById.get(entry.id);
+        if (!row) {
+          results[i] = rejectedResult(entry.key, "not_found", null);
+          continue;
+        }
+        if (row.status === "claimed" && row.claim_token === claimToken) {
+          if (permanent || row.attempts >= maxAttempts) {
+            plans.push({
+              index: i, key: entry.key, id: entry.id, kind: "dead",
+              stmt: env.DB.prepare(
+                `UPDATE queue
+                 SET status = 'dead', dead_at = ?, last_error = ?, lease_expires_at = NULL, next_attempt_at = NULL
+                 WHERE update_id = ? AND status = 'claimed' AND claim_token = ?`
+              ).bind(nowIso, normalizedErrorJson, entry.id, claimToken),
+            });
+          } else {
+            const nextAttemptAt = retryAfter !== null
+              ? new Date(nowMs + retryAfter * 1000).toISOString()
+              : nextBackoffIso(row.attempts, nowMs);
+            plans.push({
+              index: i, key: entry.key, id: entry.id, kind: "retried",
+              attempts: row.attempts, nextAttemptAt,
+              stmt: env.DB.prepare(
+                `UPDATE queue
+                 SET status = 'pending', next_attempt_at = ?, last_error = ?, lease_expires_at = NULL, claim_token = NULL
+                 WHERE update_id = ? AND status = 'claimed' AND claim_token = ?`
+              ).bind(nextAttemptAt, normalizedErrorJson, entry.id, claimToken),
+            });
+          }
+          continue;
+        }
+        const cls = classifyFailRow(row, claimToken);
+        results[i] = rejectedResult(entry.key, cls.reason, cls.status);
+      }
+      if (plans.length > 0) {
+        const batchResults = await env.DB.batch(plans.map(p => p.stmt));
+        const recheck = [];
+        plans.forEach((plan, idx) => {
+          const changes = batchResults?.[idx]?.meta?.changes ?? 0;
+          if (changes > 0) {
+            results[plan.index] = plan.kind === "dead"
+              ? { key: plan.key, outcome: "dead", status: "dead" }
+              : {
+                  key: plan.key, outcome: "retried", status: "pending",
+                  attempts: plan.attempts, next_attempt_at: plan.nextAttemptAt,
+                };
+          } else {
+            recheck.push(plan);
+          }
+        });
+        if (recheck.length > 0) {
+          const ids = recheck.map(p => p.id);
+          const placeholders = ids.map(() => "?").join(", ");
+          const fresh = await env.DB.prepare(
+            `SELECT update_id, status, claim_token FROM queue WHERE update_id IN (${placeholders})`
+          ).bind(...ids).all();
+          const freshById = new Map((fresh.results ?? []).map(r => [r.update_id, r]));
+          for (const plan of recheck) {
+            const cls = classifyFailRow(freshById.get(plan.id), claimToken);
+            results[plan.index] = rejectedResult(plan.key, cls.reason, cls.status);
+          }
+        }
+      }
+      const retried = results.filter(r => r?.outcome === "retried").map(r => r.key);
+      const dead = results.filter(r => r?.outcome === "dead").map(r => r.key);
+      const rejected = results
+        .filter(r => r?.outcome === "rejected")
+        .map(r => ({ key: r.key, reason: r.reason, status: r.status }));
+      return Response.json({
+        schema_version: API_SCHEMA_VERSION,
+        ok: true,
+        retried,
+        dead,
+        rejected,
+        results,
+      });
     }
     if (req.method === "POST" && url.pathname === "/cache") {
       await ensureSchema(env);
@@ -454,16 +882,6 @@ export default {
       const expiresAt = await storeCache(env, key, text, reply_markup, ttl);
       return Response.json({ schema_version: API_SCHEMA_VERSION, ok: true, expires_at: expiresAt });
     }
-    if (req.method === "POST" && url.pathname === "/ack") {
-      await ensureSchema(env);
-      const { keys = [] } = await req.json().catch(() => ({}));
-      const ids = keys.map(k => Number(String(k).replace(/^u:/, ""))).filter(Number.isInteger);
-      for (const id of ids) {
-        await env.DB.prepare("DELETE FROM queue WHERE update_id = ?").bind(id).run();
-      }
-      return Response.json({ ok: true, deleted: ids.length });
-    }
-
     return new Response("not found", { status: 404 });
   },
 
