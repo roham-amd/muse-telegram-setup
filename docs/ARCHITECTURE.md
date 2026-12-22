@@ -16,15 +16,18 @@ cron maintenance, HTTP contracts, security model, and latency expectations.
 | Cloudflare Worker | [`relay/worker.js`](../relay/worker.js) | Single paste-deployable ES module with no imports. Verifies the Telegram webhook, enforces the owner lock, performs instant acknowledgements and cached-screen responses, owns the pause flag, serves queue/outbound/status APIs, delivers outbound text/edit messages to Telegram, and runs cron maintenance. |
 | D1 database (`DB`) | Created in the Cloudflare dashboard | Stores `settings`, `queue`, `outbound`, and `cache`. |
 | Telegram Bot API | `api.telegram.org` | Receives the webhook from the Worker, sends messages/edits, sets/deletes the webhook. |
-| Relay connector helper | [`connectors/custom.telegram-relay/bin/relay.py`](../connectors/custom.telegram-relay/bin/relay.py) | Calls the Worker with the stored relay credential (`Authorization: Bearer`). Subcommands: `claim`, `ack`, `fail`, `status`, `cache`, `outbound text`, `outbound edit`, `outbound-status`, `queue`, `setup`, `teardown`. |
+| Relay connector helper | [`connectors/custom.telegram-relay/bin/relay.py`](../connectors/custom.telegram-relay/bin/relay.py) | Calls the Worker with the stored relay credential (`Authorization: Bearer`). Subcommands: `claim`, `ack`, `fail`, `status`, `cache`, `outbound text`, `outbound edit`, `outbound-status`, `wake-key`, `wake-key-clear`, `queue`, `setup`, `teardown`. |
 | Telegram bot connector helper | [`connectors/custom.telegram-bot/bin/telegram_bot.py`](../connectors/custom.telegram-bot/bin/telegram_bot.py) | Calls arbitrary Bot API methods, uploads files, and downloads files. Media (photos, documents, voice, audio, video) stays on this connector in v1.1. |
 | Muse skill | [`skill/telegram_bot_control/SKILL.md`](../skill/telegram_bot_control/SKILL.md) | Operating rules: owner lock, claim/ack/fail, outbound usage, pause mirroring, confirmations, cache, chat and group management. |
-| Scheduled job | [`templates/scheduled-job.md`](../templates/scheduled-job.md) | Muse's one-minute job body that calls `claim`, handles updates, edits cards through outbound, and acks with the claim token. |
+| Scheduled job | [`templates/scheduled-job.md`](../templates/scheduled-job.md) | Muse's relay-mode job body that calls `claim`, handles updates, edits cards through outbound, and acks with the claim token. Runs every minute by default, or every 15 minutes as an opt-in hook-mode backstop. |
+| Wake hook template (opt-in) | [`templates/muse-queue-wake.sh`](../templates/muse-queue-wake.sh) | Optional Phase 2 Muse hook script: polls `POST /wake-check` every 5 seconds, applies local burst damping, and emits the runtime `wake` or `silent` signal. Off by default. |
 | Tests | [`tests/`](../tests/) | Offline Node (`node:test` with an in-memory SQLite D1 shim) and Python (`unittest`) behavioral tests. No npm dependencies. |
 
-The Worker cannot call into Muse. Muse pulls work by running its scheduled job
-(one minute by default) and calling `POST /claim`. If a faster trigger is ever
-adopted, it is the conditional Muse wake hook described in section 12.
+The Worker cannot call into Muse. By default Muse pulls work by running its
+one-minute scheduled job and calling `POST /claim`. In the optional opt-in
+Phase 2 hook mode, a 5-second Muse hook script asks `POST /wake-check` whether
+due work exists and wakes a Muse worker to run the same job body on demand,
+while the scheduled job runs every 15 minutes as a backstop (section 12).
 
 ## 2. Flows
 
@@ -331,9 +334,10 @@ the first request after deployment; no manual SQL is needed.
 Settings keys in use: `db_schema_version` (`"1"`), `queue_dead_at_v1` (`"1"`,
 migration marker for already-v1 databases that predate `queue.dead_at`),
 `paused` (`"1"`/`"0"`), `paused_since`, `paused_notice_sent` (`"1"`/`"0"`),
-`resumed_at`. Reserved for the conditional Phase 2 wake hook: `wake_key_hash`,
-`wake_key_updated_at` (not written by v1.1 Phase 1 because wake endpoints are
-not shipped).
+`resumed_at`, `wake_key_hash` (64 lowercase hex SHA-256 of the optional wake
+key, written by `POST /wake-key` and cleared by `DELETE /wake-key`; absent until
+hook mode registration), and `wake_key_updated_at` (same timestamp as the last
+registration/clear).
 
 `queue`:
 
@@ -354,7 +358,7 @@ not shipped).
 | `dead_at` | TEXT | When moved to `dead`. |
 | `stale_notified_at` | TEXT | When the stale card notice was enqueued or skipped. |
 | `dead_notified_at` | TEXT | When the dead card notice was enqueued or skipped. |
-| `wake_at` | TEXT | Reserved for Phase 2 wake checks; not written in Phase 1. |
+| `wake_at` | TEXT | Last `/wake-check` wake marker for this row; set when `/wake-check` marks due pending work, and suppresses re-waking the same row within `WAKE_RETRY_SECONDS`. Null until a wake key is registered and `/wake-check` runs. |
 | `sender_id` | INTEGER | Sender id parsed at insert, used by the paused claim filter. |
 | `chat_type` | TEXT | Chat type parsed at insert. |
 | `command` | TEXT | Normalized lowercase command (trim, strip `@BotName`), or null. |
@@ -431,7 +435,10 @@ Auth model:
 - `POST /telegram`: Telegram secret header
   `X-Telegram-Bot-Api-Secret-Token: <WEBHOOK_SECRET>`; mismatch returns `403`.
 - Every other endpoint: `Authorization: Bearer <RELAY_API_KEY>`; missing or
-  wrong returns `403` plain `forbidden`.
+  wrong returns `403` plain `forbidden`. The one exception is
+  `POST /wake-check`, which is authenticated only by the raw wake key in the
+  `X-Muse-Wake-Key` header (no bearer token); its 403/503 errors are JSON
+  `apiError` envelopes.
 - JSON API responses include `schema_version: 1` and ISO 8601 UTC timestamps,
   except `/setup` and `/teardown`, which pass through Telegram's response JSON
   as-is. Error envelopes for management endpoints are
@@ -451,7 +458,10 @@ Auth model:
 | `POST /cache` | Bearer | Body `{key, text, reply_markup?, ttl_seconds?}`; upserts cache with `expires_at = now + ttl_seconds`. Response `{schema_version, ok:true, expires_at}`; invalid payload → 400. |
 | `POST /outbound` | Bearer | Body with `idempotency_key` (≤200 chars), `type` (`text`/`edit`), `text` (1–4096), optional `chat_id`, `parse_mode`, `reply_markup`, `reply_to_message_id`, `correlation_id`, `message_id` (required for edit). Inserts, supersedes older pending edits, attempts immediate delivery, returns `{schema_version, ok:true, duplicate, item}`. Media types → 400 `media_via_connector`. |
 | `GET /outbound?idempotency_key=...` | Bearer | Returns `{schema_version, ok:true, item}` or 404 `not_found`; missing/too-long key → 400 `invalid_idempotency_key`. |
-| `GET /status` | Bearer | Operational summary without message text: `now`; `queue` counts (`pending`, `claimed`, `dead`, `done_retained`, `oldest_pending_age_seconds`, `due_retries`, `stale_notified`, up to 10 `dead_items`); `pause` (`paused`, `paused_since`, `held`); `outbound` counts (`pending`, `delivered`, `dead`, `superseded`, `uncertain`, up to 10 recent dead/uncertain `dead_items`); `cache` (`keys`, `expired`); `wake` (`key_registered`, `last_wake_at` — diagnostic fields backed by reserved Phase 2 storage; no wake endpoints are shipped in Phase 1). |
+| `GET /status` | Bearer | Operational summary without message text: `now`; `queue` counts (`pending`, `claimed`, `dead`, `done_retained`, `oldest_pending_age_seconds`, `due_retries`, `stale_notified`, up to 10 `dead_items`); `pause` (`paused`, `paused_since`, `held`); `outbound` counts (`pending`, `delivered`, `dead`, `superseded`, `uncertain`, up to 10 recent dead/uncertain `dead_items`); `cache` (`keys`, `expired`); `wake` (`key_registered` from the stored wake key hash, `last_wake_at` from `MAX(queue.wake_at)`). |
+| `POST /wake-key` | Bearer | Body `{hash}`: exactly 64 lowercase hex SHA-256 characters. Stores `settings.wake_key_hash` and `settings.wake_key_updated_at`; returns `{schema_version, ok:true}`. Invalid body → 400 `invalid_body`; invalid hash → 400 `invalid_hash`. |
+| `DELETE /wake-key` | Bearer | Clears `wake_key_hash` and `wake_key_updated_at` (revocation/rotation); returns `{schema_version, ok:true}`. |
+| `POST /wake-check` | `X-Muse-Wake-Key: <raw wake key>` only | Hashes the presented key and compares to the stored hash in constant time. Missing stored hash, missing header, or mismatch → JSON 403 `forbidden`. On match: reaps expired leases, reads pause state (503 `pause_state_unavailable` fails closed with no wake update), then atomically marks up to 100 due pending items (not attempted to max, due `next_attempt_at`, not woken within `WAKE_RETRY_SECONDS`, honoring the paused filter) with `wake_at = now`. Returns only `{schema_version, wake:true|false}`; never message content, counts, claim, or ack. |
 
 Outbound item JSON fields: `id`, `idempotency_key`, `correlation_id`, `type`,
 `status`, `outcome`, `origin`, `supersede_key`, `attempts`, `error`,
@@ -489,12 +499,16 @@ CLI helper mapping (`connectors/custom.telegram-relay/bin/relay.py`):
 | `outbound text --idempotency-key K --text T [...]` | `POST /outbound` (`type: text`) |
 | `outbound edit --idempotency-key K --message-id N --text T [...]` | `POST /outbound` (`type: edit`) |
 | `outbound-status KEY` | `GET /outbound?idempotency_key=...` |
+| `wake-key --hash-file PATH` | SHA-256 hex of the whitespace-stripped file text → `POST /wake-key` (raw key never sent or printed) |
+| `wake-key-clear` | `DELETE /wake-key` |
 | `setup`, `teardown` | `POST /setup`, `POST /teardown` |
 
 The helper sends `User-Agent: Muse-Telegram-Relay/1.1`, refuses redirects,
 attaches the bearer surrogate from the credential helper, URL-encodes the
 `outbound-status` query value, and prints JSON (HTTP errors print
-`{ok:false, status, error}` and exit nonzero).
+`{ok:false, status, error}` and exit nonzero). The wake hook script does not use
+this helper or its credentials; it uses the mode-600 key file with
+`X-Muse-Wake-Key` against `/wake-check`.
 
 ## 9. Configuration and retention defaults
 
@@ -508,7 +522,7 @@ Worker variables are optional; invalid or missing values fall back to defaults.
 | `RETENTION_DAYS` | `7` | Purge age for queue `done` rows and outbound `delivered`/`superseded` rows. |
 | `DEAD_RETENTION_DAYS` | `30` | Purge age for queue `dead` rows and outbound `dead`/`uncertain` rows. |
 | `OUTBOUND_MAX_ATTEMPTS` | `5` | Outbound delivery attempts before dead-lettering. |
-| `WAKE_RETRY_SECONDS` | `600` | Reserved for Phase 2 wake checks; unused in Phase 1. |
+| `WAKE_RETRY_SECONDS` | `600` | `/wake-check` re-wake window: a pending row woken within this many seconds is not marked `wake_at` again, so one message wakes once (plus retries after ~10 minutes). Unused until a wake key is registered. |
 
 Fixed constants in `relay/worker.js`: outbound delivery lease `300` seconds;
 maintenance delivery cap `MAINTENANCE_DELIVERY_LIMIT = 4`; stale candidate cap
@@ -531,14 +545,14 @@ Honest expectations; the Worker cannot shorten Muse's own wake/trigger time.
 | --- | --- | --- |
 | Webhook → immediate ack / cached screen | < 1 s | Worker inline. |
 | Message → Muse pickup (no hook) | 0–60 s | One-minute scheduled run; default v1.1 mode. |
-| Message → Muse pickup (hook branch) | 21–106 s hook → done in Phase 0 (single wake 20.97 s; hook → start 8.40 s) | Conditional Phase 2 opt-in. 5 s hook poll plus Muse wake time; serial bursts raised hook → start up to 97.76 s, so Phase 2 adds burst damping. Not shipped in Phase 1. |
+| Message → Muse pickup (optional hook mode) | Single wake 20.97 s hook → done in Phase 0 (hook → start 8.40 s) | Phase 2 opt-in, off by default; default remains the one-minute job. 5 s hook poll plus Muse wake time; 5 wakes serialized with max hook → start 97.76 s, so the hook template damps bursts to one wake per `MUSE_WAKE_MIN_INTERVAL_SECS` (default 20 s) using local hook state. 5 s polling = 17,280 Worker requests/day (17.28% of the free 100,000/day quota) before other traffic. In hook mode the scheduled backstop runs every 15 minutes, so approval notices may be up to 15 minutes late. |
 | Agent thinking/tools | variable | The real bottleneck. |
 | Outbound text/edit delivery | < 1 s typical; retries on transient failure | Worker sends inline on POST `/outbound`; cron retries due items. |
 | Stale card notice | ~10 min | Sweeper, once per item (subject to the candidate cap); delivered on a subsequent cron run. |
 
 `/status` is the operational view; `/health` stays minimal. Stored timestamps
 for debugging: queue `received_at`, `claimed_at`, `acked_at`, `dead_at`,
-`stale_notified_at`, `dead_notified_at`, `wake_at` (reserved); outbound
+`stale_notified_at`, `dead_notified_at`, `wake_at`; outbound
 `created_at`, `claimed_at`, `delivered_at`, `dead_at`; cache `expires_at`.
 
 ## 11. Security summary
@@ -555,14 +569,24 @@ for debugging: queue `received_at`, `claimed_at`, `acked_at`, `dead_at`,
 - Outbound idempotency keys and supersede keys prevent duplicate sends for
   repeated requests and overwritten cards; ambiguous text sends park as
   `uncertain` instead of risking duplicate messages.
-- No wake endpoints are shipped in Phase 1; the conditional Phase 2 wake-key
-  exception will be documented in `SECURITY.md` only if Phase 2 ships.
+- Optional wake hook (Phase 2, opt-in): the hook runs without connector
+  credentials and uses a separate low-privilege wake key. The Worker stores only
+  the SHA-256 hash in D1 `settings`; the raw key lives in a mode-600 workspace
+  file and is sent only in the `X-Muse-Wake-Key` header over TLS to
+  `/wake-check`, which returns only a wake yes/no boolean and cannot read,
+  claim, or ack messages. `/wake-key` requires bearer auth. Hook mode stays off
+  by default; the one-minute scheduled job remains the default. Full policy:
+  `SECURITY.md` "Wake key exception".
 
 See [`SECURITY.md`](../SECURITY.md) for the full policy and reporting scope.
 
-## 12. Phase 0 hook spike result and conditional Phase 2
+## 12. Wake hook: Phase 0 spike result and opt-in Phase 2 implementation
 
-Status: **GO for Phase 2 (Tasks 14–15), conditional and opt-in.**
+Status: **GO for Phase 2 (Tasks 14–15), conditional and opt-in.** Phase 2 is
+implemented in the Worker, helper, and hook template; hook mode remains off
+unless the owner registers a wake key, enables the hook, and switches the
+scheduled job to the 15-minute backstop. The default remains the one-minute
+scheduled job.
 
 ### 12.1 Hook spike result
 
@@ -635,11 +659,61 @@ serialize and degrade latency (max hook → start 97.76 s), so Phase 2 must:
 - document that hook registration requires a `hooks.*`-capable Muse surface;
 - include hook-script HTTPS reachability verification in setup.
 
-No-go does not apply. Phase 2 (Tasks 14–15) will add `POST /wake-key`,
-`DELETE /wake-key`, `POST /wake-check` (hash-only key, returns only wake
-true/false), an optional hook script template, a 15-minute backstop schedule,
-and the wake-key security exception. Those endpoints, the hook template, and
-the 15-minute schedule are **not part of v1.1 Phase 1** and are not active in
-the current Worker. The reserved `queue.wake_at` column and `/status.wake`
-diagnostic fields exist in the schema/status shape for that future work, but
-Phase 1 does not populate or expose wake endpoints.
+No-go does not apply.
+
+### 12.3 Phase 2 implementation (opt-in)
+
+- **Endpoints and key handling.** `POST /wake-key` (bearer `RELAY_API_KEY`,
+  body `{hash}` = 64 lowercase hex SHA-256) stores `settings.wake_key_hash` and
+  `wake_key_updated_at`; `DELETE /wake-key` clears both. `relay.py wake-key
+  --hash-file PATH` hashes the whitespace-stripped file text locally and sends
+  only the digest; `relay.py wake-key-clear` calls `DELETE /wake-key`. The raw
+  key is never stored by the Worker, sent to it outside `X-Muse-Wake-Key` over
+  TLS during `/wake-check`, or printed by the helper. `POST /wake-check` hashes
+  the presented key, compares in constant time to the stored hash, and returns
+  only `{schema_version, wake:true|false}` after marking up to 100 due pending
+  rows (respecting attempts, due time, `WAKE_RETRY_SECONDS`, and the paused
+  filter). Missing hash/header or mismatch returns 403 JSON; pause-state read
+  failure returns 503 with no wake update. A wake key cannot read, claim, ack,
+  or alter queue rows beyond `wake_at`, and is rejected everywhere else.
+- **Hook script template.** `templates/muse-queue-wake.sh` is bash
+  (`set -euo pipefail`, `source "$HATCH_HOOK_RUNTIME"`) with a `YOUR_WORKER_HOST`
+  placeholder. It reads `~/workspace/telegram-bot/wake.key`, strips CR/LF,
+  never echoes/logs the key, and sends the header through a curl stdin config
+  (`-K -`) with `--proto '=https' --connect-timeout 2 --max-time 4`, so the key
+  is not in curl argv. A response matching `"wake":true` calls the runtime
+  `wake "work-waiting" '{"wake":true}'`; otherwise it calls `silent` (reasons
+  `no-work`, `damped`, `dry-run`, `no-key`, `not-configured`, or
+  `wake-check-failed`). Network/curl/non-2xx failures log a short non-secret
+  message, return `silent`, and retry on the next 5-second poll. Missing key
+  file returns `silent` without calling the Worker. With `HATCH_HOOK_DRY_RUN=1`
+  it returns `silent` (`dry-run`) without calling the Worker or updating state,
+  so a dry run does not consume the Worker's `wake_at` marker.
+- **Burst damping.** Before calling `/wake-check`, the script checks a local
+  timestamp in `$HATCH_HOOK_STATE_DIR/queue-wake-last-wake` (fallback
+  `~/.muse-queue-wake/`) and returns `silent` (`damped`) when less than
+  `MUSE_WAKE_MIN_INTERVAL_SECS` (default 20 seconds) have passed since the last
+  `"wake":true`. The timestamp is updated only when `/wake-check` returns
+  `true`. This uses local hook state, not a Worker change. Tradeoff: an update
+  arriving inside the window waits for the next allowed poll (or is claimed by
+  the already-woken worker) instead of firing a separate wake, preventing the
+  serial worker pile-up measured in Phase 0.
+- **Schedule and backstop.** The default remains the one-minute scheduled job
+  with no wake key registered and no hook enabled. In hook mode, the same
+  relay-mode job body runs every 15 minutes as a backstop and approval-card
+  notice check; hook-woken workers execute that same body on demand. Approval
+  notices (`permissions.list_pending`) are checked only on the backstop, so
+  they may arrive up to 15 minutes late. The Worker's own `* * * * *` Cron
+  Trigger is unchanged. `templates/scheduled-job.md` documents the hook-mode
+  section.
+- **Registration, verification, and rollback.** Setup is in `SETUP.md`
+  "Optional hook mode": generate ≥32 random bytes into `wake.key` (mode 600)
+  without printing, register the hash, install the script with the host
+  replaced, verify HTTPS reachability and the `/wake-check` response, then
+  from a `hooks.*`-capable Muse surface (main chat, not the Telegram poll
+  scheduled worker) `hooks.add({id,prompt,script,poll_interval_secs:5,
+  script_timeout_secs:15})` → `hooks.dry_run` → `hooks.enable`, verify one
+  wake, and move the scheduled job to 15 minutes. Rollback: `hooks.disable` or
+  `hooks.remove`, `relay.py wake-key-clear`, restore the one-minute schedule,
+  optionally delete `wake.key` and the installed script. Security policy:
+  `SECURITY.md` "Wake key exception".

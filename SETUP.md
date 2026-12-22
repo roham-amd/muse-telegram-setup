@@ -9,7 +9,7 @@ End state: Telegram is your main Muse controller. A Cloudflare relay receives th
 - `connectors/custom.telegram-relay/` — relay queue connector doc, descriptor, and Python helper. Replace `YOUR_WORKER_HOST` in `bin/relay.py` and `CONNECTOR.md` with your Worker host after deploying.
 - `skill/telegram_bot_control/` — the Muse skill with owner-lock, UX, chat management, confirmations, claims, outbound, pause mirroring, cache, and safety rules.
 - `relay/worker.js` — Cloudflare Worker source: webhook verification, owner lock, instant ack/menu, D1 queue/outbound/cache/settings, pause flag, cron maintenance, setup/teardown.
-- `templates/` — state, pending actions, bot commands, menu keyboards, and the one-minute scheduled job body.
+- `templates/` — state, pending actions, bot commands, menu keyboards, the scheduled job body (one-minute default, 15-minute hook-mode backstop), and the optional wake hook script template `templates/muse-queue-wake.sh`.
 - `docs/` — architecture, decision record, alternatives, and the v1.1 design spec.
 - `tests/` — offline Worker and Python tests.
 
@@ -79,7 +79,100 @@ Your Muse will:
 9. Verify outbound delivery: send one harmless test reply/update through `relay.py outbound text --idempotency-key setup:smoke:<date> --text ...`, inspect the returned outbound `item.status`/`outcome`, and check `relay.py outbound-status <key>`. Verify a card edit through `relay.py outbound edit --idempotency-key ... --message-id ... --text ...` when you have an ack card to target.
 10. Verify media with the real bot when credentials are available: follow the live upload/download steps in `connectors/custom.telegram-bot/CONNECTOR.md` (a ~49 MiB document upload and a download at or under Telegram's 20 MB `getFile` cap), confirm the bytes, and record the date and observed limits there. Offline tests already cover multipart construction and download safety; live verification is still pending real-user execution.
 
-Optional conditional hook pointer: a faster-than-one-minute pickup would require a Muse wake hook. It is **not shipped in v1.1 Phase 1** and no wake endpoints are active. If you want to explore it later, run the Phase 0 spike from the design spec (`docs/superpowers/specs/2026-12-22-queue-reliability-design.md` section 11) first; only on a go decision would Phase 2 add wake-key endpoints, a hook script template, a 15-minute backstop schedule, and the wake-key security exception. Otherwise keep the one-minute scheduled job.
+Optional hook mode is documented below. The default remains the one-minute scheduled job; the wake endpoints (`/wake-key`, `/wake-check`) are deployed with the Worker, but no wake key is registered and no hook is enabled unless you choose hook mode.
+
+## Optional hook mode (Phase 2, conditional/opt-in)
+
+Hook mode is optional and off by default: keep the one-minute scheduled job unless you explicitly want faster pickup, accept the extra moving parts, and are setting it up from a Muse surface that exposes `hooks.*`. Phase 0 returned conditionally GO (recorded in `docs/ARCHITECTURE.md` section 12). Worker cron stays `* * * * *`; hook mode only changes how often Muse's scheduled job runs and adds the wake hook.
+
+What to know first:
+
+- **Registration surface:** `hooks.add`, `hooks.dry_run`, `hooks.enable`, `hooks.disable`, and `hooks.remove` are available in the main Muse chat, **not** in the Telegram poll scheduled worker. Register or change the hook from a hooks.*-capable Muse surface.
+- **Hook capabilities:** hook scripts have no connector credentials or secrets, but can read a mode-600 private workspace file and use the normal shell/proxy environment. HTTPS reachability from the hook script to the Worker was not tested in Phase 0 and must be verified below.
+- **Measured latency and risk:** Phase 0 measured a single wake at 8.4 s hook to worker start and 21 s hook to done. Five back-to-back wakes ran as 5 serial workers with no coalescing, pushing hook to start up to 97.8 s (hook to done 21-106 s). The script template therefore damps bursts.
+- **Burst damping:** before calling `/wake-check`, `templates/muse-queue-wake.sh` returns `silent` if less than `MUSE_WAKE_MIN_INTERVAL_SECS` (default 20 seconds) have passed since the last `"wake":true`. The timestamp is local hook state under `HATCH_HOOK_STATE_DIR` (fallback `~/.muse-queue-wake`) and is updated only when `/wake-check` returns true. Tradeoff: a new message arriving inside the window waits for the next allowed poll or is picked up by the already-woken worker.
+- **Quota:** a 5-second poll is 17,280 Worker requests/day, ~17.3% of the free 100,000/day quota before other traffic. Silent polls do not start agent turns.
+- **Approval delay:** hook-woken workers run the same relay-mode job body on demand and wake on queued updates, but approval-card notices are checked only by the scheduled backstop. With a 15-minute backstop, Telegram approval notices may arrive up to 15 minutes late.
+- **Dry run:** with `HATCH_HOOK_DRY_RUN=1` the template returns `silent` with reason `dry-run` without calling the Worker or updating local state, so a dry run does not consume the Worker's `wake_at` marker. Verify reachability separately with the probe below.
+
+Setup steps:
+
+1. **Generate the wake key locally without printing it.** Run from Muse (or your shell); never `cat` the file or paste the key into chat or logs.
+
+   ```bash
+   umask 077
+   python3 - <<'PY'
+   import os, pathlib
+   p = pathlib.Path.home() / "workspace/telegram-bot/wake.key"
+   p.parent.mkdir(parents=True, exist_ok=True)
+   fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+   with os.fdopen(fd, "w") as f:
+       f.write(os.urandom(32).hex() + "\n")
+   os.chmod(p, 0o600)
+   PY
+   ```
+
+   Confirm `~/workspace/telegram-bot/wake.key` exists with mode `600` (for example `ls -l`, not `cat`).
+
+2. **Register only the SHA-256 hash.**
+
+   ```bash
+   python3 ~/workspace/custom-connectors/custom.telegram-relay/bin/relay.py wake-key --hash-file ~/workspace/telegram-bot/wake.key
+   ```
+
+   Expect `{"schema_version": 1, "ok": true}`; `relay.py status` should show `wake.key_registered: true`. The raw key is never sent to the Worker.
+
+3. **Install and configure the hook script.** Copy `templates/muse-queue-wake.sh` to `~/workspace/telegram-bot/muse-queue-wake.sh`, make it executable (for example `chmod 700`), and replace `YOUR_WORKER_HOST` with your Worker host only, with no `https://` (for example `muse-telegram-relay.your-subdomain.workers.dev`). Check syntax with `bash -n ~/workspace/telegram-bot/muse-queue-wake.sh`. Do not put the wake key in the script.
+
+4. **Verify HTTPS reachability and the `/wake-check` response without printing the key.**
+   - Unauthenticated reachability probe (no key; should return `403` and marks nothing):
+
+     ```bash
+     curl -sS --max-time 4 --proto '=https' -o /dev/null -w '%{http_code}\n' -X POST "https://YOUR_WORKER_HOST/wake-check"
+     ```
+
+   - Authenticated response check (reads the key file in memory, sends it only in the header over TLS, prints only the response/status):
+
+     ```bash
+     python3 - <<'PY'
+     import pathlib, urllib.error, urllib.request
+     key = (pathlib.Path.home() / "workspace/telegram-bot/wake.key").read_text().strip()
+     req = urllib.request.Request(
+         "https://YOUR_WORKER_HOST/wake-check", data=b"", method="POST",
+         headers={"X-Muse-Wake-Key": key, "User-Agent": "Muse-Telegram-Relay/1.1"})
+     try:
+         with urllib.request.urlopen(req, timeout=4) as r:
+             print(r.read().decode())
+     except urllib.error.HTTPError as e:
+         print("HTTP", e.code)
+     except Exception as e:
+         print("request failed:", type(e).__name__)
+     PY
+     ```
+
+     On an empty queue expect `{"schema_version":1,"wake":false}`; on due pending work expect `wake:true` (which marks rows as woken for the retry window). `HTTP 403` means the file key does not match the registered hash or no hash is registered; `HTTP 503` means the Worker could not read pause state from D1 (fail closed, retry).
+
+5. **Register the hook from a hooks.*-capable Muse surface (main chat).** Use the confirmed Phase 0 lifecycle, for example:
+
+   ```javascript
+   hooks.add({
+     id: "telegram-queue-wake",
+     prompt: "Run the relay-mode Telegram job body from templates/scheduled-job.md using the telegram_bot_control skill for queued work.",
+     script: "<the installed muse-queue-wake.sh script>",
+     poll_interval_secs: 5,
+     script_timeout_secs: 15
+   })
+   hooks.dry_run({id: "telegram-queue-wake"})  // expect silent, reason "dry-run"
+   hooks.enable({id: "telegram-queue-wake"})
+   ```
+
+   Pass the installed bash script in `script`; the prompt must tell the woken worker to run the same relay-mode job body, since there is no separate hook job body.
+
+6. **Verify one wake end to end.** Send a test message to your bot from the owner's Telegram account. Confirm the hook result/log shows reason `work-waiting` (not `wake-check-failed` or `damped`), a woken Muse worker replies in Telegram, and `relay.py status` shows `wake.key_registered: true` with an updated `wake.last_wake_at`. Later silent polls should report `no-work` and start no workers.
+
+7. **Switch the Muse scheduled job to the 15-minute backstop.** Change the scheduled check from every 1 minute to every 15 minutes, keeping the same relay-mode job body from `templates/scheduled-job.md`; it is now the backstop and approval-card notice check, and hook-woken workers execute that same body on demand. Remember the approval-notice delay tradeoff above. Do not change the Worker's `* * * * *` Cron Trigger.
+
+8. **Rollback to the default one-minute mode.** From a hooks.*-capable Muse surface call `hooks.disable({id: "telegram-queue-wake"})` (or `hooks.remove({id: "telegram-queue-wake"})`), run `relay.py wake-key-clear`, restore the scheduled job to every 1 minute, and optionally delete `~/workspace/telegram-bot/wake.key` and `~/workspace/telegram-bot/muse-queue-wake.sh`.
 
 ## Daily use
 
@@ -96,6 +189,7 @@ Optional conditional hook pointer: a faster-than-one-minute pickup would require
 ## Rollback and troubleshooting
 
 - Rollback: Muse calls relay `/teardown`, which deletes the webhook. Then switch the scheduled job back to Telegram `getUpdates` polling. If you are removing the relay entirely, delete the `* * * * *` Cron Trigger in Worker -> Settings -> Triggers as well.
+- Hook mode rollback: `hooks.disable` or `hooks.remove` the hook from a hooks.*-capable Muse chat, run `relay.py wake-key-clear`, restore the scheduled job to every 1 minute, and optionally delete `~/workspace/telegram-bot/wake.key` and the installed hook script.
 - Telegram 404: malformed token path or token shape. Keep the credential surrogate unquoted in the helper path.
 - Telegram 401: token revoked or invalid. Generate a new BotFather token and re-enter it securely in Muse and Cloudflare.
 - Telegram 409 on `getUpdates`: a webhook or another poller is active.
@@ -104,6 +198,7 @@ Optional conditional hook pointer: a faster-than-one-minute pickup would require
 - Relay 503 `pause_state_unavailable` on `claim`: the Worker could not read the pause flag from D1, so it claimed nothing (fail closed). Check the D1 binding and try again.
 - No stale/failure card notices, retries, or cleanup: confirm the `* * * * *` Cron Trigger exists in Worker -> Settings -> Triggers -> Cron Triggers and inspect `/status` (`queue.dead_items`, `outbound.dead_items`, `outbound.uncertain`, `cache.expired`).
 - Outbound item `uncertain` with `ambiguous_send`: a text send timed out after Telegram may have delivered it, so the Worker did not auto-retry to avoid a duplicate. Check Telegram; if it did not arrive, send a new message with a new idempotency key. Edits retry safely instead.
-- Instant ack but slow result: expected. The relay acknowledges instantly; Muse work starts on the one-minute pickup/claim. Cached read-only screens display instantly and refresh in the background. The optional wake hook is conditional and not part of v1.1 Phase 1.
+- Instant ack but slow result: expected. The relay acknowledges instantly; by default Muse work starts on the one-minute pickup/claim (or on the wake hook if optional hook mode is enabled). Cached read-only screens display instantly and refresh in the background.
+- Hook mode troubles: hook stderr `wake-check failed (curl exit ...)` means DNS/TLS/proxy/timeout or the `YOUR_WORKER_HOST` placeholder is not replaced; rerun the reachability probe and check the hook environment can reach the Worker over HTTPS. `HTTP 403` on `/wake-check` means no hash is registered, the key file is empty/unreadable, or the file key was replaced without re-running `relay.py wake-key --hash-file`; `HTTP 503` means the Worker could not read pause state from D1 (nothing was woken; it retries). Reason `damped` is normal within `MUSE_WAKE_MIN_INTERVAL_SECS` (default 20 s). In hook mode approval notices can be up to 15 minutes late because the backstop job runs every 15 minutes; if the hook keeps failing, the backstop still runs, or roll back to the one-minute job.
 - Media upload/download: offline tests cover the helper, but live verification with the real bot is still pending; run the steps in `connectors/custom.telegram-bot/CONNECTOR.md` and record the observed limits there. Uploads near Telegram's 50 MB limit may succeed while downloads over Telegram's lower `getFile` cap (about 20 MB) cannot be fetched.
 - Keep the Muse app installed for secure approvals, payments, credential entry, account connections, and settings.

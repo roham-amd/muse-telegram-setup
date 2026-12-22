@@ -44,6 +44,7 @@ The result is a Telegram-first Muse workflow that feels fast, while keeping secu
 - 💬 **Full chat management** — `/newchat`, `/chat`, `/sendchat`, `/renamechat`, `/archivechat`, `/restorechat`, `/deletechat`.
 - 📎 **Rich input** — plain language, voice, photos, documents, video, location, and forwarded messages.
 - ⏰ **Reminders and scheduled checks** — one-minute scheduled job template included; reminders and replies use the outbound queue.
+- ⚡ **Optional wake hook (Phase 2, opt-in)** — a 5-second Muse wake hook template plus 15-minute backstop schedule; off by default, with a hash-only wake key, burst damping, and a documented security exception.
 - 👥 **Groups and channels** — minimal registry and `/tgchats` / `/tgchat` commands.
 - 🔁 **Safe rollback** — one call tears down the webhook and restores direct polling.
 
@@ -92,18 +93,28 @@ sequenceDiagram
 | --- | --- | --- |
 | Webhook → immediate ack / cached screen | < 1 s | Worker inline. |
 | Message → Muse pickup (no hook) | 0–60 s | One-minute scheduled run (default v1.1). |
-| Message → Muse pickup (hook branch) | Conditional, pending Phase 0 measurement | Optional wake hook is not shipped in v1.1 Phase 1; would use a 5 s poll plus Muse wake time (reported risk: 3–4 minute wake delay). |
+| Message → Muse pickup (optional hook mode) | Single wake: 8.4 s hook → worker start, ~21 s hook → done (Phase 0) | Opt-in Phase 2 mode; default remains the one-minute job. 5 s `/wake-check` poll plus Muse wake time. Back-to-back wakes serialize (up to 97.8 s hook → start in Phase 0), so the hook template damps bursts to one wake per `MUSE_WAKE_MIN_INTERVAL_SECS` (default 20 s). |
 | Agent thinking/tools | variable | The real bottleneck. |
 | Outbound text/edit delivery | < 1 s typical; retries on transient failure | Worker sends inline; cron retries due items. |
 | Stale card notice | ~10 min | Sweeper, once per item; delivered on a later cron run. |
 
+### Optional wake hook mode (Phase 2, opt-in)
+
+By default Muse polls the relay on a one-minute scheduled job. Optionally, you can enable a Muse wake hook (`templates/muse-queue-wake.sh`) that polls `POST /wake-check` every 5 seconds; when due pending work exists, the hook wakes a Muse worker that runs the same relay-mode job body on demand, and the scheduled job drops to a 15-minute backstop and approval-card notice check. Wake endpoints (`/wake-key`, `/wake-check`) are deployed with the Worker, but hook mode stays off until you register a wake key and enable the hook.
+
+- **Security:** the hook has no connector credentials; the Worker stores only the wake key's SHA-256 hash in D1, the raw key lives in a mode-600 `~/workspace/telegram-bot/wake.key` file, and `/wake-check` returns only `{schema_version, wake}` — no message content, counts, claim, or ack. See [`SECURITY.md`](SECURITY.md) "Wake key exception".
+- **Cost and risk:** 5-second polling is 17,280 Worker requests/day (~17.3% of the free 100,000/day quota) before other traffic; silent polls start no agent turns. Phase 0 latency and burst risk are in the table above; the template damps bursts using local hook state updated only on `"wake":true`.
+- **Tradeoff:** approval notices may arrive up to 15 minutes late in hook mode because the backstop job runs every 15 minutes.
+- **Registration:** `hooks.*` tools are available in the main Muse chat, not in the Telegram poll scheduled worker.
+- **Setup and rollback:** key generation, hash-only registration, reachability check, `hooks.add`/`dry_run`/`enable`, and rollback (`hooks.disable`/`remove`, `relay.py wake-key-clear`, restore the one-minute job) are in [`SETUP.md`](SETUP.md) "Optional hook mode". The Phase 0 spike result and decision are in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) section 12.
+
 | Component | Path | Responsibility |
 | --- | --- | --- |
 | Telegram bot connector | [`connectors/custom.telegram-bot/`](connectors/custom.telegram-bot/) | Descriptor, docs, and Python helper for the Bot API, including media upload/download. |
-| Relay connector | [`connectors/custom.telegram-relay/`](connectors/custom.telegram-relay/) | Descriptor, docs, and Python helper for `claim`/`ack`/`fail`, `status`, `cache`, outbound, diagnostics, and setup/teardown. |
+| Relay connector | [`connectors/custom.telegram-relay/`](connectors/custom.telegram-relay/) | Descriptor, docs, and Python helper for `claim`/`ack`/`fail`, `status`, `cache`, outbound, diagnostics, `wake-key`/`wake-key-clear`, and setup/teardown. |
 | Muse skill | [`skill/telegram_bot_control/`](skill/telegram_bot_control/) | Operating rules: owner lock, UX, confirmations, claims, outbound, pause mirroring, caching, safety. |
-| Cloudflare Worker | [`relay/worker.js`](relay/worker.js) | Webhook verification, instant ack/menu, D1 queue/outbound/cache/settings, pause flag, cron maintenance. |
-| Templates | [`templates/`](templates/) | Bot commands, menu keyboards, state, pending actions, scheduled job. |
+| Cloudflare Worker | [`relay/worker.js`](relay/worker.js) | Webhook verification, instant ack/menu, D1 queue/outbound/cache/settings, pause flag, cron maintenance, hash-only wake key and wake check endpoints. |
+| Templates | [`templates/`](templates/) | Bot commands, menu keyboards, state, pending actions, scheduled job, optional wake hook script. |
 | Docs | [`docs/`](docs/) | Architecture, ADR, alternatives, and the v1.1 design spec. |
 | Tests | [`tests/`](tests/) | Offline Node Worker tests and Python connector/helper tests. |
 
@@ -129,7 +140,7 @@ contracts are documented in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 │   └── worker.js                    # Cloudflare Worker source (single ES module)
 ├── skill/
 │   └── telegram_bot_control/        # Muse skill definition and instructions
-├── templates/                       # Bot commands, menus, state, scheduled job
+├── templates/                       # Bot commands, menus, state, scheduled job, wake hook script
 ├── tests/
 │   ├── worker-*.test.mjs            # Offline Worker/D1/Cron behavioral tests
 │   ├── helpers/                     # D1 shim and test harness
@@ -154,8 +165,9 @@ Plain language, voice notes, photos, documents, video, location shares, and forw
 ## Security model
 
 - **Single owner.** `OWNER_ID` and the state file lock the bot to one Telegram account. Messages from anyone else are ignored or privately refused.
-- **Webhook verification.** The Worker rejects `/telegram` requests that lack the `X-Telegram-Bot-Api-Secret-Token` header. `/health` is the only unauthenticated read; all management endpoints require `Authorization: Bearer <RELAY_API_KEY>`.
-- **Authenticated control API.** `/queue`, `/claim`, `/ack`, `/fail`, `/cache`, `/outbound`, `/status`, `/setup`, and `/teardown` require `Authorization: Bearer <RELAY_API_KEY>`.
+- **Webhook verification.** The Worker rejects `/telegram` requests that lack the `X-Telegram-Bot-Api-Secret-Token` header. `/health` is the only unauthenticated read; all management endpoints require `Authorization: Bearer <RELAY_API_KEY>`, and the optional `/wake-check` wake endpoint requires the separate wake key header.
+- **Authenticated control API.** `/queue`, `/claim`, `/ack`, `/fail`, `/cache`, `/outbound`, `/status`, `/setup`, `/teardown`, and `/wake-key` require `Authorization: Bearer <RELAY_API_KEY>`.
+- **Hash-only wake key exception.** The optional wake hook runs without connector credentials; the Worker stores only the wake key's SHA-256 hash in D1, the raw key lives in a mode-600 workspace file and is sent only in `X-Muse-Wake-Key` over TLS to `/wake-check`, which returns only a wake yes/no boolean and cannot read, claim, or ack messages. `/wake-key` registration, rotation, and compromise response are in [`SECURITY.md`](SECURITY.md).
 - **Claim fencing.** `/claim` leases rows with a per-call claim token; `/ack` and `/fail` only mutate rows still `claimed` with that token, so a stale or overlapping Muse run cannot ack or fail work reclaimed by another run. Outbound delivery uses the same lease/token fencing.
 - **Worker-owned pause.** Only the Worker toggles the pause flag, on the owner's private `/pause` and `/resume` webhook updates; `/claim` fails closed (`503`) if the pause state cannot be read.
 - **Outbound safety.** Idempotency keys prevent repeat sends on retried requests, later edits supersede pending older edits on the same card, and ambiguous text-send timeouts park as `uncertain` instead of being retried into duplicates.

@@ -44,10 +44,10 @@ python3 ~/workspace/custom-connectors/custom.telegram-relay/bin/relay.py teardow
 
 ### Wake key and wake-check
 
-- The optional Muse wake hook uses a separate low-privilege wake key. Generate it locally (for example ~32 random bytes) into a private workspace file such as `~/workspace/telegram-bot/wake.key` with mode 600; the raw key never goes to the Worker, repo, logs, or chat.
+- The optional Muse wake hook uses a separate low-privilege wake key. Generate it locally (for example ~32 random bytes) into a private workspace file such as `~/workspace/telegram-bot/wake.key` with mode 600. The raw key is never stored by the Worker and is sent only in the `X-Muse-Wake-Key` header over TLS during `/wake-check`; never put it in the repo, logs, or chat.
 - `wake-key --hash-file PATH` reads the key file text, strips surrounding whitespace, and sends only its SHA-256 hex digest to `POST /wake-key` with bearer auth. The Worker stores only `settings.wake_key_hash` and `settings.wake_key_updated_at`; the command never prints the raw key.
 - `wake-key-clear` calls `DELETE /wake-key` with bearer auth to revoke the key and clear both settings. Rotate by replacing the private key file and registering it again with `wake-key --hash-file`.
-- The hook calls `POST /wake-check` with header `X-Muse-Wake-Key: <raw key>` and no bearer token; the Worker hashes the presented key and compares in constant time, returning only `{schema_version, wake}` (`true` when due pending work was marked for wake, otherwise `false`). No stored hash, missing header, or mismatch returns 403. The hook reads the private key file directly; setup and hook registration are documented separately.
+- The hook calls `POST /wake-check` with header `X-Muse-Wake-Key: <raw key>` and no bearer token; the Worker hashes the presented key and compares in constant time, returning only `{schema_version, wake}` (`true` when due pending work was marked for wake, otherwise `false`). No stored hash, missing header, or mismatch returns 403. The hook reads the private key file directly; hook script installation and registration are in `templates/muse-queue-wake.sh` and `SETUP.md` "Optional hook mode".
 
 ### Queue, setup, and teardown
 

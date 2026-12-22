@@ -56,28 +56,25 @@ Rejected for now:
 3. Multiple Muse instances share one bot, so media can no longer be assumed to
    be generated and sent by the same online Muse run.
 
-## 3. Muse wake hook (conditional Phase 2, pending spike)
+## 3. Muse wake hook (Phase 2, opt-in; Phase 0 GO)
 
-Muse is triggered by a one-minute scheduled job today, so pickup waits 0–60
-seconds. A Muse `hooks.add` script polled every 5 seconds could ask the Worker
-whether work is waiting using a hash-only wake key (`/wake-check` returning only
-a boolean) and wake a worker sooner; the scheduled job would then run every 15
-minutes as a backstop.
+Muse is triggered by a one-minute scheduled job by default, so pickup waits
+0–60 seconds. A Muse `hooks.add` script polled every 5 seconds can ask the
+Worker whether work is waiting using a hash-only wake key (`/wake-check`
+returning only a boolean) and wake a worker sooner; in hook mode the scheduled
+job runs every 15 minutes as a backstop.
 
-This was **not** enabled in v1.1 Phase 1 because the hook mechanism is
-unverified and hook-woken workers have been reported taking 3–4 minutes, which
+This was **not** enabled in v1.1 Phase 1 because the hook mechanism was
+unverified and hook-woken workers had been reported taking 3–4 minutes, which
 would be worse than the one-minute job. A user-run Phase 0 spike (see
-`docs/ARCHITECTURE.md` section 12 and the design spec section 11) decides go or
-no-go:
-
-- **Go:** hook reliably wakes, latency is acceptable (under about 60 seconds,
-  ideally 5–10 seconds), or saved agent runs are worth more than speed (5-second
-  polling is 17,280 requests/day, about 17.3% of the free 100k/day quota before
-  other traffic). Only then ship `/wake-key`, `/wake-check`, the hook script
-  template, the 15-minute backstop, and the SECURITY wake-key exception.
-- **No-go:** keep the one-minute job and ship no enabled wake code.
-
-As of Phase 1, wake endpoints are not shipped or active.
+`docs/ARCHITECTURE.md` section 12 and the design spec section 11) returned
+conditionally GO, so Phase 2 ships `/wake-key`, `/wake-check`, the hook script
+template with burst damping, the 15-minute backstop variant, and the SECURITY
+wake-key exception. Hook mode remains opt-in and off by default: the one-minute
+scheduled job stays the default unless the owner registers a wake key and
+enables the hook. Hook registration requires a `hooks.*`-capable Muse surface,
+and setup verifies HTTPS reachability from the hook script to the Worker
+because Phase 0 did not test it.
 
 ## 4. Other rejected v1.1 options (summary)
 
