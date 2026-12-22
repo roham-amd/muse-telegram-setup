@@ -1,0 +1,57 @@
+name: Feature request
+description: Suggest an improvement or a new capability
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for suggesting an improvement! Please describe the problem first, then the solution you have in mind.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem does this solve?
+      description: Describe the workflow or limitation you are hitting.
+      placeholder: When I ..., I cannot ...
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: What should happen instead? Include example commands or Telegram flows if useful.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Other approaches or workarounds you tried.
+    validations:
+      required: false
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Cloudflare Worker (relay/worker.js)
+        - Telegram bot connector
+        - Relay connector
+        - Muse skill
+        - Templates
+        - Documentation / setup steps
+        - Developer experience / CI
+        - Other
+    validations:
+      required: true
+  - type: checkboxes
+    id: scope
+    attributes:
+      label: Scope check
+      options:
+        - label: This can work on the free Cloudflare and Telegram plans.
+          required: false
+        - label: This keeps secure Muse approvals, payments, and credential entry in the Muse app.
+          required: false
+        - label: I did not include any secrets or personal data.
+          required: true

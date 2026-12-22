@@ -1,0 +1,5 @@
+name: "telegram_bot_control"
+title: "Telegram Bot Control"
+description: "Operate the user's personal Telegram bot @YOUR_BOT_USERNAME, receive commands from the user's locked Telegram account, and reply or act through Muse."
+category: "Work and knowledge"
+include_in_prompt: true

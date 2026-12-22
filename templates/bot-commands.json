@@ -1,0 +1,15 @@
+{
+  "commands": [
+    {"command": "menu", "description": "Open the Muse control panel"},
+    {"command": "today", "description": "Show today at a glance"},
+    {"command": "tasks", "description": "Show open tasks and reminders"},
+    {"command": "chats", "description": "List and manage Muse chats"},
+    {"command": "pending", "description": "Show approvals waiting for you"},
+    {"command": "status", "description": "Check Muse and open work"},
+    {"command": "newchat", "description": "Create a Muse side chat"},
+    {"command": "tgchats", "description": "List Telegram groups and channels"},
+    {"command": "pause", "description": "Pause acting on Telegram requests"},
+    {"command": "resume", "description": "Resume acting on Telegram requests"},
+    {"command": "help", "description": "See what Muse can do"}
+  ]
+}

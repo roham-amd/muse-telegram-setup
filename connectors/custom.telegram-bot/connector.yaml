@@ -1,0 +1,6 @@
+id: "custom.telegram-bot"
+title: "Telegram Bot"
+description: "Control the user's personal Telegram bot @YOUR_BOT_USERNAME through the Telegram Bot API, including reading updates, sending messages and media, and managing the bot."
+include_in_prompt: true
+require_auth: true
+aliases: ["Telegram", "YOUR_BOT_USERNAME"]

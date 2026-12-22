@@ -1,0 +1,18 @@
+{
+  "main_menu_text_html": "<b>Muse</b>\nYour control panel. Tap an action, or just type or send a voice message.",
+  "inline_keyboard": [
+    [{"text": "📅 Today", "callback_data": "menu:today"}, {"text": "✓ Tasks", "callback_data": "menu:tasks"}],
+    [{"text": "💬 Chats", "callback_data": "menu:chats"}, {"text": "🔐 Approvals", "callback_data": "menu:pending"}],
+    [{"text": "● Status", "callback_data": "menu:status"}, {"text": "＋ New chat", "callback_data": "menu:newchat"}]
+  ],
+  "reply_keyboard": {
+    "keyboard": [
+      [{"text": "📅 Today"}, {"text": "✓ Tasks"}],
+      [{"text": "💬 Chats"}, {"text": "🔐 Approvals"}],
+      [{"text": "● Status"}, {"text": "☰ Menu"}]
+    ],
+    "resize_keyboard": true,
+    "is_persistent": true,
+    "input_field_placeholder": "Ask Muse anything…"
+  }
+}

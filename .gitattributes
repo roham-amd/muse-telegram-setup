@@ -1,0 +1,26 @@
+# Normalize line endings to LF in the repository and on checkout.
+* text=auto eol=lf
+
+# Explicit text types
+*.md text
+*.json text
+*.jsonl text
+*.js text
+*.py text
+*.yaml text
+*.yml text
+*.toml text
+*.txt text
+
+# Binary files
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.zip binary
+*.pdf binary
+*.sqlite binary
+*.sqlite3 binary
+*.db binary

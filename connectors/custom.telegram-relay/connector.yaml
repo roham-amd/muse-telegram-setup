@@ -1,0 +1,6 @@
+id: "custom.telegram-relay"
+title: "Telegram Relay"
+description: "Read Your Cloudflare Telegram relay queue, acknowledge processed updates, and set or remove the bot webhook for instant Telegram acknowledgement."
+include_in_prompt: true
+require_auth: true
+aliases: ["Cloudflare Telegram relay", "instant ack relay"]

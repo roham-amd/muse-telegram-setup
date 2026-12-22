@@ -1,0 +1,103 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Validate files
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install YAML parser
+        run: python -m pip install --quiet pyyaml
+
+      - name: Check Python syntax
+        run: |
+          python -m py_compile connectors/custom.telegram-bot/bin/telegram_bot.py
+          python -m py_compile connectors/custom.telegram-relay/bin/relay.py
+
+      - name: Check Worker syntax
+        run: node --input-type=module --check < relay/worker.js
+
+      - name: Validate JSON files
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          files = sorted(Path(".").rglob("*.json"))
+          for path in files:
+              json.loads(path.read_text(encoding="utf-8"))
+              print(f"ok {path}")
+          print(f"validated {len(files)} JSON file(s)")
+          PY
+
+      - name: Validate YAML files
+        run: |
+          python - <<'PY'
+          import yaml
+          from pathlib import Path
+
+          files = sorted(
+              p for p in Path(".").rglob("*")
+              if p.suffix in {".yml", ".yaml"} and ".git" not in p.parts
+          )
+          for path in files:
+              yaml.safe_load(path.read_text(encoding="utf-8"))
+              print(f"ok {path}")
+          print(f"validated {len(files)} YAML file(s)")
+          PY
+
+      - name: Check for committed secrets
+        run: |
+          python - <<'PY'
+          import re
+          import subprocess
+          from pathlib import Path
+
+          patterns = {
+              "Telegram bot token": re.compile(r"\b\d{8,10}:[A-Za-z0-9_-]{35}\b"),
+              "GitHub token": re.compile(r"\bgh[pousr]_[A-Za-z0-9]{36,}\b"),
+              "OpenAI-style key": re.compile(r"\bsk-[A-Za-z0-9]{20,}\b"),
+              "AWS access key": re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+              "Private key block": re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+          }
+
+          tracked = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+          hits = []
+          for name in tracked:
+              path = Path(name)
+              if not path.is_file():
+                  continue
+              try:
+                  text = path.read_text(encoding="utf-8")
+              except (UnicodeDecodeError, OSError):
+                  continue
+              for label, pattern in patterns.items():
+                  if pattern.search(text):
+                      hits.append(f"{name}: possible {label}")
+
+          if hits:
+              print("\n".join(hits))
+              raise SystemExit("Potential secret detected; remove it before merging.")
+          print(f"scanned {len(tracked)} tracked file(s): no secret patterns found")
+          PY

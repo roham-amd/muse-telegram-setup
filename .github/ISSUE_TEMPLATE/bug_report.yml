@@ -1,0 +1,69 @@
+name: Bug report
+description: Report something that does not work as documented
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a problem!
+
+        **Do not include tokens, secrets, chat IDs, Worker URLs, or personal data.** Use Security → Report a vulnerability for security issues.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: A clear description of the problem and what you expected instead.
+      placeholder: I ran ... and expected ... but got ...
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Which setup step or command triggers the issue?
+      placeholder: |
+        1. Follow SETUP.md step ...
+        2. Send /menu in Telegram
+        3. See ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized logs or errors
+      description: Paste error messages after removing secrets, IDs, and hostnames.
+      render: text
+    validations:
+      required: false
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - Cloudflare Worker (relay/worker.js)
+        - Telegram bot connector
+        - Relay connector
+        - Muse skill
+        - Templates
+        - Documentation / setup steps
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, Python version, Node version, and whether you used the direct-polling or relay path.
+      placeholder: Windows 11, Python 3.12, Cloudflare free plan, relay enabled
+    validations:
+      required: false
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checklist
+      options:
+        - label: I removed all secrets, tokens, chat IDs, and personal data.
+          required: true
+        - label: I checked SETUP.md troubleshooting and existing issues.
+          required: true
