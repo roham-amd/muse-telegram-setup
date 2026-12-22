@@ -10,13 +10,91 @@ const MENU = {
   ],
 };
 
-async function tg(env, method, params) {
-  const r = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/${method}`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(params),
+export async function tgRequest(env, method, params, timeoutMs = 10000) {
+  const controller = new AbortController();
+  let timer = null;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      reject(new Error("telegram request timed out"));
+    }, timeoutMs);
   });
-  return r.json().catch(() => ({ ok: false }));
+  try {
+    const r = await Promise.race([
+      fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/${method}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(params),
+        signal: controller.signal,
+      }),
+      timeout,
+    ]);
+    let body = null;
+    try {
+      const parsed = await r.json();
+      body = parsed && typeof parsed === "object" ? parsed : null;
+    } catch {
+      body = null;
+    }
+    return { httpStatus: r.status, body, networkError: false };
+  } catch {
+    return { httpStatus: null, body: null, networkError: true };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function tg(env, method, params) {
+  const { body } = await tgRequest(env, method, params);
+  return body ?? { ok: false };
+}
+
+export function normalizeCommand(text) {
+  if (typeof text !== "string") return null;
+  const trimmed = text.trim();
+  if (!trimmed.startsWith("/")) return null;
+  const token = trimmed.split(/\s+/)[0].slice(1);
+  const bare = token.split("@")[0].toLowerCase();
+  return bare || null;
+}
+
+const SCREEN_LABELS = new Map([
+  ["📅 today", "today"],
+  ["✓ tasks", "tasks"],
+  ["💬 chats", "chats"],
+  ["🔐 approvals", "pending"],
+  ["● status", "status"],
+]);
+
+export function screenCacheKey(text) {
+  if (typeof text !== "string") return null;
+  const trimmed = text.trim();
+  const command = normalizeCommand(trimmed);
+  if (command && ["today", "tasks", "chats", "pending", "status"].includes(command)) return command;
+  return SCREEN_LABELS.get(trimmed.toLowerCase()) ?? null;
+}
+
+export async function lookupCache(env, key) {
+  const row = await env.DB.prepare("SELECT value, expires_at FROM cache WHERE key = ?").bind(key).first();
+  if (!row || !row.expires_at || !(Date.parse(row.expires_at) > Date.now())) return null;
+  try {
+    const parsed = JSON.parse(row.value);
+    if (!parsed || typeof parsed.text !== "string") return null;
+    return { text: parsed.text, reply_markup: parsed.reply_markup ?? null };
+  } catch {
+    return null;
+  }
+}
+
+export async function storeCache(env, key, text, replyMarkup, ttlSeconds = 86400) {
+  const now = new Date();
+  const updatedAt = now.toISOString();
+  const expiresAt = new Date(now.getTime() + ttlSeconds * 1000).toISOString();
+  await env.DB.prepare(
+    `INSERT INTO cache (key, value, updated_at, expires_at) VALUES (?, ?, ?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at, expires_at = excluded.expires_at`
+  ).bind(key, JSON.stringify({ text, reply_markup: replyMarkup ?? null }), updatedAt, expiresAt).run();
+  return expiresAt;
 }
 
 function senderOf(u) {
@@ -216,7 +294,7 @@ export default {
     const url = new URL(req.url);
 
     if (req.method === "GET" && url.pathname === "/health") {
-      return Response.json({ ok: true, service: "muse-telegram-relay" });
+      return Response.json({ ok: true, service: "muse-telegram-relay", schema_version: API_SCHEMA_VERSION });
     }
 
     // Telegram webhook: verify secret header before anything else.
@@ -233,62 +311,98 @@ export default {
 
       if (!isOwner) {
         if (chat?.type === "private" && sender) {
-          ctx.waitUntil(tg(env, "sendMessage", { chat_id: chat.id, text: "This is a private bot." }));
+          await tg(env, "sendMessage", { chat_id: chat.id, text: "This is a private bot." });
         }
         return new Response("ok");
       }
 
       await ensureSchema(env);
-      const existing = await env.DB.prepare("SELECT update_id FROM queue WHERE update_id = ?")
-        .bind(update.update_id).first();
-      if (existing) return new Response("ok");
+
+      const messageText = update.message?.text ?? "";
+      const inserted = await env.DB.prepare(
+        `INSERT OR IGNORE INTO queue (update_id, payload, received_at, status, sender_id, chat_type, command)
+         VALUES (?, ?, ?, 'pending', ?, ?, ?)`
+      ).bind(
+        update.update_id,
+        JSON.stringify(update),
+        new Date().toISOString(),
+        sender?.id ?? null,
+        chat?.type ?? null,
+        normalizeCommand(messageText),
+      ).run();
+      if (!inserted?.meta?.changes) return new Response("ok");
 
       let ackMessageId = null;
-      const text = update.message?.text ?? "";
       if (chat && chat.type === "private") {
-        ctx.waitUntil(tg(env, "sendChatAction", { chat_id: chat.id, action: "typing" }));
-        if (text === "/menu" || text === "/start" || text === "☰ Menu") {
-          const sent = await tg(env, "sendMessage", {
-            chat_id: chat.id,
-            text: "<b>Muse</b>\nYour control panel. Tap an action, or just type or send a voice message.",
-            parse_mode: "HTML",
-            reply_markup: MENU,
-          });
-          ackMessageId = sent?.result?.message_id ?? null;
-        } else if (update.callback_query) {
-          ctx.waitUntil(tg(env, "answerCallbackQuery", {
-            callback_query_id: update.callback_query.id, text: "Working on it…",
-          }));
-          const action = String(update.callback_query.data || "").replace(/^menu:/, "");
-          const cached = await env.DB.prepare("SELECT value FROM cache WHERE key = ?").bind(action).first();
-          if (cached && update.callback_query.message) {
-            const screen = JSON.parse(cached.value);
-            ctx.waitUntil(tg(env, "editMessageText", {
-              chat_id: chat.id,
-              message_id: update.callback_query.message.message_id,
-              text: screen.text,
-              parse_mode: "HTML",
-              reply_markup: screen.reply_markup,
-            }));
-          } else if (update.callback_query.message) {
-            ctx.waitUntil(tg(env, "editMessageText", {
-              chat_id: chat.id,
-              message_id: update.callback_query.message.message_id,
-              text: "⏳ Loading…",
-              parse_mode: "HTML",
-            }));
+        if (update.callback_query) {
+          const cb = update.callback_query;
+          const data = String(cb.data ?? "");
+          if (data.startsWith("menu:")) {
+            await tg(env, "answerCallbackQuery", { callback_query_id: cb.id, text: "Working on it…" });
+            const action = data.slice("menu:".length);
+            const cached = await lookupCache(env, action);
+            if (cb.message) {
+              if (cached) {
+                await tg(env, "editMessageText", {
+                  chat_id: chat.id,
+                  message_id: cb.message.message_id,
+                  text: cached.text,
+                  parse_mode: "HTML",
+                  reply_markup: cached.reply_markup ?? undefined,
+                });
+              } else {
+                await tg(env, "editMessageText", {
+                  chat_id: chat.id,
+                  message_id: cb.message.message_id,
+                  text: "⏳ Loading…",
+                  parse_mode: "HTML",
+                });
+              }
+            }
+          } else {
+            await tg(env, "answerCallbackQuery", {
+              callback_query_id: cb.id,
+              text: "Got it — working on it.",
+            });
           }
         } else if (update.message) {
-          const sent = await tg(env, "sendMessage", {
-            chat_id: chat.id, text: "⏳ Got it — working on it.",
-          });
-          ackMessageId = sent?.result?.message_id ?? null;
+          ctx.waitUntil(tg(env, "sendChatAction", { chat_id: chat.id, action: "typing" }));
+          const command = normalizeCommand(messageText);
+          if (command === "menu" || command === "start" || messageText.trim() === "☰ Menu") {
+            const sent = await tg(env, "sendMessage", {
+              chat_id: chat.id,
+              text: "<b>Muse</b>\nYour control panel. Tap an action, or just type or send a voice message.",
+              parse_mode: "HTML",
+              reply_markup: MENU,
+            });
+            ackMessageId = sent?.result?.message_id ?? null;
+          } else {
+            const key = screenCacheKey(messageText);
+            const cached = key ? await lookupCache(env, key) : null;
+            if (cached) {
+              const params = {
+                chat_id: chat.id,
+                text: cached.text,
+                parse_mode: "HTML",
+              };
+              if (cached.reply_markup) params.reply_markup = cached.reply_markup;
+              const sent = await tg(env, "sendMessage", params);
+              ackMessageId = sent?.result?.message_id ?? null;
+            } else {
+              const sent = await tg(env, "sendMessage", {
+                chat_id: chat.id,
+                text: "⏳ Got it — working on it.",
+              });
+              ackMessageId = sent?.result?.message_id ?? null;
+            }
+          }
         }
       }
 
-      await env.DB.prepare(
-        "INSERT OR IGNORE INTO queue (update_id, payload, ack_message_id, received_at) VALUES (?, ?, ?, ?)"
-      ).bind(update.update_id, JSON.stringify(update), ackMessageId, new Date().toISOString()).run();
+      if (ackMessageId !== null) {
+        await env.DB.prepare("UPDATE queue SET ack_message_id = ? WHERE update_id = ?")
+          .bind(ackMessageId, update.update_id).run();
+      }
       return new Response("ok");
     }
 
@@ -325,14 +439,20 @@ export default {
     }
     if (req.method === "POST" && url.pathname === "/cache") {
       await ensureSchema(env);
-      const { key, text, reply_markup } = await req.json().catch(() => ({}));
-      if (!/^[a-z0-9_-]{1,40}$/.test(key || "") || typeof text !== "string") {
-        return Response.json({ ok: false, error: "key and text required" }, { status: 400 });
+      const body = await req.json().catch(() => null);
+      const { key, text, reply_markup, ttl_seconds } = body && typeof body === "object" ? body : {};
+      const ttl = ttl_seconds === undefined ? 86400 : ttl_seconds;
+      const invalid =
+        typeof key !== "string" || !/^[a-z0-9_-]{1,40}$/.test(key) ||
+        typeof text !== "string" ||
+        (reply_markup !== undefined && reply_markup !== null &&
+          (typeof reply_markup !== "object" || Array.isArray(reply_markup))) ||
+        !Number.isInteger(ttl) || ttl < 60 || ttl > 604800;
+      if (invalid) {
+        return Response.json({ schema_version: API_SCHEMA_VERSION, ok: false, error: "invalid cache payload" }, { status: 400 });
       }
-      await env.DB.prepare(
-        "INSERT INTO cache (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at"
-      ).bind(key, JSON.stringify({ text, reply_markup }), new Date().toISOString()).run();
-      return Response.json({ ok: true });
+      const expiresAt = await storeCache(env, key, text, reply_markup, ttl);
+      return Response.json({ schema_version: API_SCHEMA_VERSION, ok: true, expires_at: expiresAt });
     }
     if (req.method === "POST" && url.pathname === "/ack") {
       await ensureSchema(env);
