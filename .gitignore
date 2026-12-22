@@ -100,3 +100,7 @@ $RECYCLE.BIN/
 *.tgz
 *.7z
 *.rar
+
+
+docs/superpowers/
+docs/adr
