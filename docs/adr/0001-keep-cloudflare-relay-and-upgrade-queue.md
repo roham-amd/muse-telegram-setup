@@ -3,7 +3,6 @@
 - Status: Accepted
 - Date: 2026-12-22
 - Deciders: repo maintainer and v1.1 design review
-- Design spec: [`docs/superpowers/specs/2026-12-22-queue-reliability-design.md`](../superpowers/specs/2026-12-22-queue-reliability-design.md)
 - Architecture: [`docs/ARCHITECTURE.md`](../ARCHITECTURE.md)
 - Alternatives: [`docs/ALTERNATIVES.md`](../ALTERNATIVES.md)
 

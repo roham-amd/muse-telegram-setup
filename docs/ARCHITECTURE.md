@@ -8,8 +8,6 @@ wake hook; v1.2 adds doctor, trace/correlation, the action ledger, recovery
 buttons, lease renewal, scheduled outbound, Markdown rendering, and richer
 `/status` metrics on the same free Worker + D1 plan.
 
-- Design specs: [`docs/superpowers/specs/2026-12-22-queue-reliability-design.md`](superpowers/specs/2026-12-22-queue-reliability-design.md),
-  [`docs/superpowers/specs/2026-12-22-v1.2-operations-recovery-design.md`](superpowers/specs/2026-12-22-v1.2-operations-recovery-design.md)
 - Decision records: [`docs/adr/0001-keep-cloudflare-relay-and-upgrade-queue.md`](adr/0001-keep-cloudflare-relay-and-upgrade-queue.md),
   [`docs/adr/0002-v1.2-operations-recovery.md`](adr/0002-v1.2-operations-recovery.md)
 - Alternatives and future options: [`docs/ALTERNATIVES.md`](ALTERNATIVES.md)

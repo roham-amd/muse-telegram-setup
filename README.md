@@ -145,8 +145,7 @@ contracts are documented in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 │   ├── ARCHITECTURE.md              # Components, queue/outbound/pause/cron, schema, APIs
 │   ├── ALTERNATIVES.md              # Deferred file-queue transport and R2 triggers
 │   ├── DEMO.md                      # Free-plan v1.2 walkthrough
-│   ├── adr/                         # Architecture decision records (0001, 0002)
-│   └── superpowers/specs/           # v1.1/v1.2 design specs and plans
+│   └── adr/                         # Architecture decision records (0001, 0002)
 ├── relay/
 │   └── worker.js                    # Cloudflare Worker source (single ES module)
 ├── skill/
