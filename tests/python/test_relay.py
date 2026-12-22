@@ -481,31 +481,44 @@ class MarkdownFormattingTests(unittest.TestCase):
         expected = "Use <b>bold</b>, <i>italic</i>, <i>under</i>, <s>gone</s>, and <code>a &lt; b</code>.\n\nA &lt; B &amp; C"
         self.assertEqual(relay.markdown_to_telegram_html(markdown), expected)
 
+    def test_markdown_link_urls_are_not_rewritten_by_emphasis(self):
+        markdown = "[a](https://example.com/_under_/__bold__/**star**/~~gone~~)"
+        expected = '<a href="https://example.com/_under_/__bold__/**star**/~~gone~~">a</a>'
+        self.assertEqual(relay.markdown_to_telegram_html(markdown), expected)
+        markdown2 = "[**bold** and `code`](https://example.com/a_b_c)"
+        expected2 = '<a href="https://example.com/a_b_c"><b>bold</b> and <code>code</code></a>'
+        self.assertEqual(relay.markdown_to_telegram_html(markdown2), expected2)
+
     def test_chunking_keeps_each_chunk_within_limit(self):
         self.assertEqual(relay.chunk_telegram_html("short", 4096), ["short"])
         chunks = relay.chunk_telegram_html("one\n\ntwo\n\nthree", 10)
         self.assertEqual(chunks, ["one\n\ntwo", "three"])
         self.assertTrue(all(len(chunk) <= 10 for chunk in chunks))
 
-    def test_chunking_splits_oversized_paragraph(self):
-        chunks = relay.chunk_telegram_html("alpha beta gamma delta", 12)
-        self.assertEqual(chunks, ["alpha beta", "gamma delta"])
-        self.assertTrue(all(len(chunk) <= 12 for chunk in chunks))
+    def test_chunking_rejects_oversized_single_line(self):
+        with self.assertRaises(ValueError):
+            relay.chunk_telegram_html("alpha beta gamma delta", 12)
+        with self.assertRaises(ValueError):
+            relay.chunk_telegram_html("<b>1234567890&amp;tail</b>", 20)
 
-    def test_chunking_preserves_balanced_html_tags(self):
-        html = relay.markdown_to_telegram_html(
-            "**" + "word " * 12 + "** and [link](https://example.com)"
-        )
-        chunks = relay.chunk_telegram_html(html, 40)
+    def test_chunking_preserves_balanced_html_tags_across_lines(self):
+        html = "<b>line one\nline two\nline three</b>"
+        chunks = relay.chunk_telegram_html(html, 22)
         self.assertGreater(len(chunks), 1)
         for chunk in chunks:
-            self.assertLessEqual(len(chunk), 40)
+            self.assertLessEqual(len(chunk), 22)
             self.assertEqual(chunk.count("<b>"), chunk.count("</b>"), chunk)
-            self.assertEqual(chunk.count("<a "), chunk.count("</a>"), chunk)
         import re
-        visible = "".join(re.sub(r"<[^>]+>", "", chunk) for chunk in chunks)
-        self.assertEqual(visible.count("word"), 12)
-        self.assertIn("link", visible)
+        visible = "\n".join(re.sub(r"<[^>]+>", "", chunk) for chunk in chunks)
+        self.assertEqual(visible, "line one\nline two\nline three")
+
+    def test_chunking_keeps_entities_atomic_at_line_boundaries(self):
+        html = "<b>1234567890&amp;tail</b>\n<b>next</b>"
+        chunks = relay.chunk_telegram_html(html, 26)
+        self.assertEqual(chunks, ["<b>1234567890&amp;tail</b>", "<b>next</b>"])
+        self.assertTrue(all(len(chunk) <= 26 for chunk in chunks))
+        for chunk in chunks:
+            self.assertNotIn("&", chunk.replace("&amp;", ""))
 
 
 if __name__ == "__main__":

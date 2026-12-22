@@ -15,12 +15,24 @@ def escape_html(text):
     return str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
+def _apply_emphasis(text):
+    text = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", text)
+    text = re.sub(r"__(.+?)__", r"<b>\1</b>", text)
+    text = re.sub(r"~~(.+?)~~", r"<s>\1</s>", text)
+    text = re.sub(r"(?<![\w*])\*(?!\s)(.+?)(?<!\s)\*(?![\w*])", r"<i>\1</i>", text)
+    text = re.sub(r"(?<!\w)_(?!\s)(.+?)(?<!\s)_(?!\w)", r"<i>\1</i>", text)
+    return text
+
+
 def inline_markdown(text):
     placeholders = []
 
+    def token(index):
+        return f"\uE000{index}\uE001"
+
     def stash(value):
         placeholders.append(value)
-        return f"\x00{len(placeholders) - 1}\x00"
+        return token(len(placeholders) - 1)
 
     def code_repl(match):
         return stash(f"<code>{escape_html(match.group(1))}</code>")
@@ -29,17 +41,14 @@ def inline_markdown(text):
     text = escape_html(text)
 
     def link_repl(match):
+        label = _apply_emphasis(match.group(1))
         url = match.group(2).replace('"', "&quot;")
-        return f'<a href="{url}">{match.group(1)}</a>'
+        return stash(f'<a href="{url}">{label}</a>')
 
     text = re.sub(r"\[([^\]]+)\]\(([^)\s]+)\)", link_repl, text)
-    text = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", text)
-    text = re.sub(r"__(.+?)__", r"<b>\1</b>", text)
-    text = re.sub(r"~~(.+?)~~", r"<s>\1</s>", text)
-    text = re.sub(r"(?<![\w*])\*(?!\s)(.+?)(?<!\s)\*(?![\w*])", r"<i>\1</i>", text)
-    text = re.sub(r"(?<!\w)_(?!\s)(.+?)(?<!\s)_(?!\w)", r"<i>\1</i>", text)
-    for index, value in enumerate(placeholders):
-        text = text.replace(f"\x00{index}\x00", value)
+    text = _apply_emphasis(text)
+    for index in range(len(placeholders) - 1, -1, -1):
+        text = text.replace(token(index), placeholders[index])
     return text
 
 
@@ -109,105 +118,70 @@ def markdown_to_telegram_html(text):
     return "\n".join(out)
 
 
-def _split_oversized_line(line, limit):
-    chunks = []
-    current = ""
-    for word in line.split(" "):
-        candidate = word if not current else current + " " + word
-        if len(candidate) <= limit:
-            current = candidate
+def _apply_line_tags(stack, line):
+    new_stack = list(stack)
+    for part in re.split(r"(<[^>]+>)", line):
+        if not part or not (part.startswith("<") and part.endswith(">")):
             continue
-        if current:
-            chunks.append(current)
-            current = ""
-        while len(word) > limit:
-            chunks.append(word[:limit])
-            word = word[limit:]
-        current = word
-    if current:
-        chunks.append(current)
-    return chunks
+        if part.startswith("</"):
+            match = re.match(r"^</\s*([A-Za-z0-9]+)", part)
+            if not match:
+                raise ValueError("unsupported closing tag in HTML chunking")
+            tag_name = match.group(1).lower()
+            if not new_stack or new_stack[-1][2] != tag_name:
+                raise ValueError("unbalanced closing tag in HTML chunking")
+            new_stack.pop()
+        else:
+            match = re.match(r"^<\s*([A-Za-z0-9]+)", part)
+            if not match:
+                raise ValueError("unsupported opening tag in HTML chunking")
+            tag_name = match.group(1).lower()
+            new_stack.append((part, f"</{tag_name}>", tag_name))
+    return new_stack
 
 
-def _chunk_html_preserving_tags(html, limit):
+def _closers(stack):
+    return "".join(close_tag for _, close_tag, _ in reversed(stack))
+
+
+def _openers(stack):
+    return "".join(open_tag for open_tag, _, _ in stack)
+
+
+def _chunk_html_by_lines(html, limit):
     chunks = []
     buf = ""
-    open_stack = []  # list of (open_tag, close_tag, tag_name)
+    open_stack = []
+    has_line = False
 
-    def closers(stack):
-        return "".join(close_tag for _, close_tag, _ in reversed(stack))
-
-    def openers(stack):
-        return "".join(open_tag for open_tag, _, _ in stack)
-
-    def flush():
-        nonlocal buf
-        if buf and buf != openers(open_stack):
-            chunk = buf + closers(open_stack)
-            if chunk.strip():
+    def flush_current():
+        nonlocal buf, has_line
+        if has_line:
+            chunk = (buf + _closers(open_stack)).rstrip("\n")
+            if chunk:
                 chunks.append(chunk)
-        buf = openers(open_stack)
+        buf = _openers(open_stack)
+        has_line = False
 
-    def add_text(piece):
-        nonlocal buf
-        remaining = piece
-        while remaining:
-            candidate = buf + remaining
-            if len(candidate) + len(closers(open_stack)) <= limit:
-                buf = candidate
-                return
-            if buf and buf != openers(open_stack):
-                flush()
-            available = limit - len(buf) - len(closers(open_stack))
-            if available <= 0:
-                raise ValueError("chunk limit is too small for the HTML tags in use")
-            buf += remaining[:available]
-            remaining = remaining[available:]
-            if remaining:
-                flush()
-
-    for part in re.split(r"(<[^>]+>)", html):
-        if not part:
+    for line in html.split("\n"):
+        trial_stack = _apply_line_tags(open_stack, line)
+        joiner = "\n" if has_line else ""
+        trial_buf = buf + joiner + line
+        if len(trial_buf) + len(_closers(trial_stack)) <= limit:
+            buf = trial_buf
+            open_stack = trial_stack
+            has_line = True
             continue
-        if part.startswith("<") and part.endswith(">"):
-            if part.startswith("</"):
-                tag_name_match = re.match(r"^</\s*([A-Za-z0-9]+)", part)
-                tag_name = tag_name_match.group(1).lower() if tag_name_match else ""
-                match_index = None
-                for index in range(len(open_stack) - 1, -1, -1):
-                    if open_stack[index][2] == tag_name:
-                        match_index = index
-                        break
-                if match_index is None:
-                    continue
-                stack_after = open_stack[:match_index] + open_stack[match_index + 1:]
-                if len(buf) + len(part) + len(closers(stack_after)) <= limit:
-                    buf += part
-                    open_stack[:] = stack_after
-                else:
-                    flush()
-                    open_stack[:] = stack_after
-                    buf = openers(open_stack)
-                continue
-            tag_name_match = re.match(r"^<\s*([A-Za-z0-9]+)", part)
-            if not tag_name_match:
-                continue
-            tag_name = tag_name_match.group(1).lower()
-            pair = (part, f"</{tag_name}>", tag_name)
-            stack_after = open_stack + [pair]
-            if len(buf) + len(part) + len(closers(stack_after)) > limit:
-                flush()
-            if len(buf) + len(part) + len(closers(stack_after)) > limit:
-                raise ValueError("chunk limit is too small for the HTML tags in use")
-            buf += part
-            open_stack.append(pair)
-            continue
-        for atom in re.findall(r"\s*\S+\s*|\s+", part):
-            add_text(atom)
-    if buf and buf != openers(open_stack):
-        chunk = buf + closers(open_stack)
-        if chunk.strip():
-            chunks.append(chunk)
+        if has_line:
+            flush_current()
+        trial_stack = _apply_line_tags(open_stack, line)
+        trial_buf = buf + line
+        if len(trial_buf) + len(_closers(trial_stack)) > limit:
+            raise ValueError("a single line exceeds the chunk limit")
+        buf = trial_buf
+        open_stack = trial_stack
+        has_line = True
+    flush_current()
     return chunks
 
 
@@ -217,45 +191,7 @@ def chunk_telegram_html(html, limit=TELEGRAM_TEXT_LIMIT):
     html = str(html)
     if len(html) <= limit:
         return [html]
-    if "<" in html:
-        return _chunk_html_preserving_tags(html, limit)
-    chunks = []
-    current = ""
-
-    def flush():
-        nonlocal current
-        if current:
-            chunks.append(current)
-            current = ""
-
-    for paragraph in html.split("\n\n"):
-        if not paragraph:
-            continue
-        joiner = "\n\n" if current else ""
-        if len(current) + len(joiner) + len(paragraph) <= limit:
-            current += joiner + paragraph
-            continue
-        flush()
-        if len(paragraph) <= limit:
-            current = paragraph
-            continue
-        pieces = []
-        for line in paragraph.split("\n"):
-            if len(line) <= limit:
-                pieces.append(line)
-            else:
-                pieces.extend(_split_oversized_line(line, limit))
-        for piece in pieces:
-            if not piece:
-                continue
-            candidate = piece if not current else current + "\n" + piece
-            if len(candidate) <= limit:
-                current = candidate
-            else:
-                flush()
-                current = piece
-    flush()
-    return chunks
+    return _chunk_html_by_lines(html, limit)
 
 
 def prepare_outbound_text(text, markdown):

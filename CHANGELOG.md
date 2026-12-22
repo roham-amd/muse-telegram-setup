@@ -37,7 +37,9 @@ Operations, traceability, and recovery on the same free Cloudflare Worker + D1 p
 - **Markdown rendering** — `--markdown` on outbound text/edit plus
   `relay.py markdown --text/--file [--chunk-size N]` render headings, lists,
   blockquotes, fenced/inline code, links, emphasis, strikethrough, and simple
-  tables to escaped Telegram HTML with chunk preview.
+  tables to escaped Telegram HTML with chunk preview. Chunking splits on line
+  boundaries, balances HTML tags, keeps entities atomic, and errors on a line
+  that cannot fit; link URLs are never rewritten by emphasis markers.
 - **Docs** — `README.fa.md` (Persian overview), `docs/DEMO.md`, ADR 0002,
   updated README/SETUP/SECURITY/ARCHITECTURE/ALTERNATIVES/connectors/skill/
   scheduled-job/PROMPT.
@@ -54,7 +56,7 @@ Operations, traceability, and recovery on the same free Cloudflare Worker + D1 p
   subrequest test remains under 50.
 - Tests now cover migration, doctor, status metrics, trace/correlation, action
   ledger, scheduled outbound, Markdown rendering/chunking, renewal, recovery
-  notices/callbacks, and Python CLI shapes (63 Node tests, 41 Python tests).
+  notices/callbacks, and Python CLI shapes (63 Node tests, 43 Python tests).
 
 ### Deferred
 

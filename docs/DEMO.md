@@ -130,7 +130,10 @@ relay.py markdown --text '## Title
 
 Use `relay.py outbound text|edit ... --markdown` for messages up to 4096
 characters, or `relay.py markdown --file answer.md --chunk-size 4096` to preview
-`chunks` for long answers. Media still goes through the Telegram bot connector.
+`chunks` for long answers. Chunks split only on line boundaries, keep HTML tags
+balanced and entities atomic, and report an error if a single line cannot fit
+(shorten that line in the source Markdown). Media still goes through the
+Telegram bot connector.
 
 ## 7. Still deferred
 
