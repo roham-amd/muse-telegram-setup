@@ -1,11 +1,190 @@
 #!/usr/bin/env python3
 """Call Your Cloudflare Telegram relay queue with the stored relay key."""
-import argparse, hashlib, json, sys, urllib.error, urllib.parse, urllib.request
+import argparse, hashlib, json, re, sys, urllib.error, urllib.parse, urllib.request
+from pathlib import Path
 sys.path.insert(0, "/opt/muse/skills/custom-connector-setup/bin")
 from dynamic_credentials import add_surrogate_to_request, read_json_response
 
 BASE = "https://YOUR_WORKER_HOST"
 HOST = "YOUR_WORKER_HOST"
+ACTION_STATUSES = ["started", "succeeded", "failed", "unknown"]
+TELEGRAM_TEXT_LIMIT = 4096
+
+
+def escape_html(text):
+    return str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def inline_markdown(text):
+    placeholders = []
+
+    def stash(value):
+        placeholders.append(value)
+        return f"\x00{len(placeholders) - 1}\x00"
+
+    def code_repl(match):
+        return stash(f"<code>{escape_html(match.group(1))}</code>")
+
+    text = re.sub(r"`([^`]+)`", code_repl, text)
+    text = escape_html(text)
+
+    def link_repl(match):
+        url = match.group(2).replace('"', "&quot;")
+        return f'<a href="{url}">{match.group(1)}</a>'
+
+    text = re.sub(r"\[([^\]]+)\]\(([^)\s]+)\)", link_repl, text)
+    text = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", text)
+    text = re.sub(r"__(.+?)__", r"<b>\1</b>", text)
+    text = re.sub(r"~~(.+?)~~", r"<s>\1</s>", text)
+    text = re.sub(r"(?<![\w*])\*(?!\s)(.+?)(?<!\s)\*(?![\w*])", r"<i>\1</i>", text)
+    text = re.sub(r"(?<!\w)_(?!\s)(.+?)(?<!\s)_(?!\w)", r"<i>\1</i>", text)
+    for index, value in enumerate(placeholders):
+        text = text.replace(f"\x00{index}\x00", value)
+    return text
+
+
+def _table_separator(line):
+    stripped = line.strip()
+    if "|" not in stripped:
+        return False
+    cells = [cell.strip() for cell in stripped.strip("|").split("|")]
+    return bool(cells) and all(re.fullmatch(r":?-{3,}:?", cell) for cell in cells)
+
+
+def markdown_to_telegram_html(text):
+    lines = str(text).replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    out = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            i += 1
+            code_lines = []
+            while i < len(lines) and not lines[i].strip().startswith("```"):
+                code_lines.append(lines[i])
+                i += 1
+            if i < len(lines):
+                i += 1
+            out.append("<pre><code>" + escape_html("\n".join(code_lines)) + "</code></pre>")
+            continue
+        if "|" in line and i + 1 < len(lines) and _table_separator(lines[i + 1]):
+            header = [cell.strip() for cell in line.strip().strip("|").split("|")]
+            i += 2
+            rows = []
+            while i < len(lines) and lines[i].strip() and "|" in lines[i]:
+                rows.append([cell.strip() for cell in lines[i].strip().strip("|").split("|")])
+                i += 1
+            width_count = len(header)
+            all_rows = [header] + [(row + [""] * width_count)[:width_count] for row in rows]
+            widths = [max(len(row[col]) for row in all_rows) for col in range(width_count)]
+            rendered = []
+            for row_index, row in enumerate(all_rows):
+                rendered.append(" | ".join(row[col].ljust(widths[col]) for col in range(width_count)))
+                if row_index == 0:
+                    rendered.append("-+-".join("-" * width for width in widths))
+            out.append("<pre>" + escape_html("\n".join(rendered)) + "</pre>")
+            continue
+        heading = re.match(r"^\s{0,3}(#{1,6})\s+(.*)$", line)
+        if heading:
+            out.append("<b>" + inline_markdown(heading.group(2).strip()) + "</b>")
+            i += 1
+            continue
+        if re.fullmatch(r"\s{0,3}([-*_])(?:\s*\1){2,}\s*", line):
+            out.append("────────")
+            i += 1
+            continue
+        quote = re.match(r"^\s{0,3}>\s?(.*)$", line)
+        if quote:
+            out.append("▎ " + inline_markdown(quote.group(1)))
+            i += 1
+            continue
+        bullet = re.match(r"^(\s*)[-*+]\s+(.*)$", line)
+        if bullet:
+            out.append(bullet.group(1) + "• " + inline_markdown(bullet.group(2)))
+            i += 1
+            continue
+        out.append(inline_markdown(line))
+        i += 1
+    return "\n".join(out)
+
+
+def _split_oversized_line(line, limit):
+    chunks = []
+    current = ""
+    for word in line.split(" "):
+        candidate = word if not current else current + " " + word
+        if len(candidate) <= limit:
+            current = candidate
+            continue
+        if current:
+            chunks.append(current)
+            current = ""
+        while len(word) > limit:
+            chunks.append(word[:limit])
+            word = word[limit:]
+        current = word
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def chunk_telegram_html(html, limit=TELEGRAM_TEXT_LIMIT):
+    if not isinstance(limit, int) or limit <= 0:
+        raise ValueError("limit must be a positive integer")
+    html = str(html)
+    if len(html) <= limit:
+        return [html]
+    chunks = []
+    current = ""
+
+    def flush():
+        nonlocal current
+        if current:
+            chunks.append(current)
+            current = ""
+
+    for paragraph in html.split("\n\n"):
+        if not paragraph:
+            continue
+        joiner = "\n\n" if current else ""
+        if len(current) + len(joiner) + len(paragraph) <= limit:
+            current += joiner + paragraph
+            continue
+        flush()
+        if len(paragraph) <= limit:
+            current = paragraph
+            continue
+        pieces = []
+        for line in paragraph.split("\n"):
+            if len(line) <= limit:
+                pieces.append(line)
+            else:
+                pieces.extend(_split_oversized_line(line, limit))
+        for piece in pieces:
+            if not piece:
+                continue
+            candidate = piece if not current else current + "\n" + piece
+            if len(candidate) <= limit:
+                current = candidate
+            else:
+                flush()
+                current = piece
+    flush()
+    return chunks
+
+
+def prepare_outbound_text(text, markdown):
+    if not markdown:
+        return text
+    rendered = markdown_to_telegram_html(text)
+    if len(rendered) > TELEGRAM_TEXT_LIMIT:
+        print(json.dumps({
+            "ok": False,
+            "error": "markdown output exceeds 4096 characters; split it with relay.py markdown",
+        }), file=sys.stderr)
+        raise SystemExit(1)
+    return rendered
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args):
@@ -78,11 +257,16 @@ def main():
     action_set = sub.add_parser("action-set")
     action_set.add_argument("--update-id", type=int, required=True)
     action_set.add_argument("--key", required=True)
-    action_set.add_argument("--status", choices=["started", "succeeded", "failed", "unknown"], required=True)
+    action_set.add_argument("--status", choices=ACTION_STATUSES, required=True)
     action_set.add_argument("--detail", default=None)
     actions_cmd = sub.add_parser("actions")
     actions_cmd.add_argument("--update-id", type=int, required=True)
     actions_cmd.add_argument("--key", default=None)
+    markdown_cmd = sub.add_parser("markdown")
+    markdown_source = markdown_cmd.add_mutually_exclusive_group(required=True)
+    markdown_source.add_argument("--text", default=None)
+    markdown_source.add_argument("--file", default=None)
+    markdown_cmd.add_argument("--chunk-size", type=int, default=TELEGRAM_TEXT_LIMIT)
     cache = sub.add_parser("cache")
     cache.add_argument("key")
     cache.add_argument("--text", required=True)
@@ -97,6 +281,8 @@ def main():
     outbound_text.add_argument("--reply-to-message-id", type=int, default=None)
     outbound_text.add_argument("--chat-id", default=None)
     outbound_text.add_argument("--correlation-id", default=None)
+    outbound_text.add_argument("--send-at", default=None)
+    outbound_text.add_argument("--markdown", action="store_true")
     outbound_edit = outbound_sub.add_parser("edit")
     outbound_edit.add_argument("--idempotency-key", required=True)
     outbound_edit.add_argument("--message-id", type=int, required=True)
@@ -104,6 +290,7 @@ def main():
     outbound_edit.add_argument("--reply-markup", default=None)
     outbound_edit.add_argument("--chat-id", default=None)
     outbound_edit.add_argument("--correlation-id", default=None)
+    outbound_edit.add_argument("--markdown", action="store_true")
     outbound_status = sub.add_parser("outbound-status")
     outbound_status.add_argument("key")
     wake_key = sub.add_parser("wake-key")
@@ -148,6 +335,21 @@ def main():
         if args.key is not None:
             path += "&action_key=" + urllib.parse.quote(args.key)
         request("GET", path)
+    elif args.command == "markdown":
+        if args.file is not None:
+            try:
+                raw = Path(args.file).read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                print(json.dumps({"ok": False, "error": "cannot read --file"}), file=sys.stderr)
+                raise SystemExit(1)
+        else:
+            raw = args.text
+        try:
+            chunks = chunk_telegram_html(markdown_to_telegram_html(raw), args.chunk_size)
+        except ValueError as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
+            raise SystemExit(1)
+        print(json.dumps({"chunks": chunks}))
     elif args.command == "cache":
         payload = {"key": args.key, "text": args.text}
         if args.reply_markup is not None:
@@ -158,8 +360,10 @@ def main():
         payload = {
             "type": args.outbound_command,
             "idempotency_key": args.idempotency_key,
-            "text": args.text,
+            "text": prepare_outbound_text(args.text, args.markdown),
         }
+        if args.outbound_command == "text" and args.send_at is not None:
+            payload["send_at"] = args.send_at
         add_optional(payload, [
             ("message_id", getattr(args, "message_id", None)),
             ("reply_markup", parse_json_object(args.reply_markup, "--reply-markup")

@@ -261,6 +261,9 @@ function outboundItemJson(row) {
     attempts: row.attempts,
     error: parseJsonOrNull(row.error),
     telegram_message_id: row.telegram_message_id ?? null,
+    scheduled_for: row.scheduled_for ?? null,
+    next_attempt_at: row.next_attempt_at ?? null,
+    discarded_at: row.discarded_at ?? null,
     created_at: row.created_at,
     delivered_at: row.delivered_at ?? null,
     dead_at: row.dead_at ?? null,
@@ -347,6 +350,21 @@ function validateOutboundBody(body, env) {
     }
     replyToMessageId = body.reply_to_message_id;
   }
+  let scheduledFor = null;
+  const rawSendAt = body.send_at;
+  if (type === "edit" && rawSendAt !== undefined && rawSendAt !== null) {
+    return { ok: false, code: "send_at_not_supported", message: "send_at is supported only for text outbound items" };
+  }
+  if (rawSendAt !== undefined && rawSendAt !== null) {
+    if (typeof rawSendAt !== "string" || rawSendAt.trim().length === 0) {
+      return { ok: false, code: "invalid_send_at", message: "send_at must be an ISO datetime string" };
+    }
+    const parsedMs = Date.parse(rawSendAt);
+    if (!Number.isFinite(parsedMs)) {
+      return { ok: false, code: "invalid_send_at", message: "send_at must be an ISO datetime string" };
+    }
+    scheduledFor = new Date(parsedMs).toISOString();
+  }
   return {
     ok: true,
     value: {
@@ -359,6 +377,7 @@ function validateOutboundBody(body, env) {
       parse_mode: parseMode,
       reply_markup: replyMarkup,
       reply_to_message_id: replyToMessageId,
+      scheduled_for: scheduledFor,
       supersede_key: type === "edit" ? `card:${chatId}:${messageId}` : null,
     },
   };
@@ -370,13 +389,13 @@ async function createOutboundItem(env, value, nowIso) {
     `INSERT INTO outbound (
        id, idempotency_key, correlation_id, type, chat_id, text, message_id, parse_mode,
        reply_markup, reply_to_message_id, status, origin, supersede_key, attempts,
-       created_at, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 'api', ?, 0, ?, ?)
+       scheduled_for, next_attempt_at, created_at, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 'api', ?, 0, ?, ?, ?, ?)
      ON CONFLICT(idempotency_key) DO NOTHING`
   ).bind(
     id, value.idempotency_key, value.correlation_id, value.type, value.chat_id, value.text,
     value.message_id, value.parse_mode, value.reply_markup, value.reply_to_message_id,
-    value.supersede_key, nowIso, nowIso
+    value.supersede_key, value.scheduled_for ?? null, value.scheduled_for ?? null, nowIso, nowIso
   );
   let inserted = false;
   if (value.supersede_key) {

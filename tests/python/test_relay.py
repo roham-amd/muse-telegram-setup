@@ -195,6 +195,66 @@ class RelayCliTests(unittest.TestCase):
             },
         )
 
+    def test_outbound_text_scheduled_and_markdown(self):
+        self.assert_single_request(
+            ["outbound", "text", "--idempotency-key", "k", "--text", "## Hi\n\n- **bold**",
+             "--send-at", "2026-12-23T10:00:00Z", "--markdown"],
+            "/outbound",
+            "POST",
+            {
+                "type": "text",
+                "idempotency_key": "k",
+                "text": "<b>Hi</b>\n\n• <b>bold</b>",
+                "send_at": "2026-12-23T10:00:00Z",
+            },
+        )
+
+    def test_outbound_edit_markdown(self):
+        self.assert_single_request(
+            ["outbound", "edit", "--idempotency-key", "e", "--message-id", "55",
+             "--text", "**done**", "--markdown"],
+            "/outbound",
+            "POST",
+            {
+                "type": "edit",
+                "idempotency_key": "e",
+                "message_id": 55,
+                "text": "<b>done</b>",
+            },
+        )
+
+    def test_markdown_command_chunks_without_http(self):
+        opener, stdout, stderr, _ = invoke(
+            ["markdown", "--text", "one\n\ntwo\n\nthree", "--chunk-size", "10"]
+        )
+        self.assertEqual(opener.requests, [])
+        self.assertEqual(json.loads(stdout), {"chunks": ["one\n\ntwo", "three"]})
+        self.assertEqual(stderr, "")
+
+    def test_markdown_command_reads_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "message.md"
+            path.write_text("# Title\n\nBody `<x>`", encoding="utf-8")
+            opener, stdout, stderr, _ = invoke(["markdown", "--file", str(path)])
+        self.assertEqual(opener.requests, [])
+        self.assertEqual(json.loads(stdout), {"chunks": ["<b>Title</b>\n\nBody <code>&lt;x&gt;</code>"]})
+        self.assertEqual(stderr, "")
+
+    def test_markdown_outbound_too_long_exits_before_http(self):
+        opener = FakeOpener([])
+        stderr = io.StringIO()
+        with mock.patch.object(urllib.request, "build_opener", return_value=opener), \
+                mock.patch.object(sys, "argv", [
+                    "relay.py", "outbound", "text", "--idempotency-key", "k",
+                    "--text", "x" * 4097, "--markdown",
+                ]), \
+                contextlib.redirect_stderr(stderr):
+            with self.assertRaises(SystemExit) as raised:
+                relay.main()
+        self.assertNotEqual(raised.exception.code, 0)
+        self.assertEqual(opener.requests, [])
+        self.assertIn("4096", stderr.getvalue())
+
     def test_outbound_edit(self):
         self.assert_single_request(
             ["outbound", "edit", "--idempotency-key", "e", "--message-id", "55",
@@ -394,6 +454,43 @@ class RelayCliTests(unittest.TestCase):
         self.assertEqual(output["ok"], False)
         self.assertEqual(output["status"], 400)
         self.assertIn("invalid_limit", output["error"])
+
+
+class MarkdownFormattingTests(unittest.TestCase):
+    def test_blocks_headings_lists_quotes_code_and_tables(self):
+        markdown = (
+            "## Deploy\n\n"
+            "- **bold** and [docs](https://example.com/a?b=1&c=2) and `x < y`\n\n"
+            "> quoted *em*\n\n"
+            "```js\nconst x = 1 < 2;\n```\n\n"
+            "| Name | Value |\n"
+            "| --- | --- |\n"
+            "| a | 1 |"
+        )
+        expected = (
+            "<b>Deploy</b>\n\n"
+            "• <b>bold</b> and <a href=\"https://example.com/a?b=1&amp;c=2\">docs</a> and <code>x &lt; y</code>\n\n"
+            "▎ quoted <i>em</i>\n\n"
+            "<pre><code>const x = 1 &lt; 2;</code></pre>\n\n"
+            "<pre>Name | Value\n-----+------\na    | 1    </pre>"
+        )
+        self.assertEqual(relay.markdown_to_telegram_html(markdown), expected)
+
+    def test_inline_formatting_and_html_escaping(self):
+        markdown = "Use **bold**, *italic*, _under_, ~~gone~~, and `a < b`.\n\nA < B & C"
+        expected = "Use <b>bold</b>, <i>italic</i>, <i>under</i>, <s>gone</s>, and <code>a &lt; b</code>.\n\nA &lt; B &amp; C"
+        self.assertEqual(relay.markdown_to_telegram_html(markdown), expected)
+
+    def test_chunking_keeps_each_chunk_within_limit(self):
+        self.assertEqual(relay.chunk_telegram_html("short", 4096), ["short"])
+        chunks = relay.chunk_telegram_html("one\n\ntwo\n\nthree", 10)
+        self.assertEqual(chunks, ["one\n\ntwo", "three"])
+        self.assertTrue(all(len(chunk) <= 10 for chunk in chunks))
+
+    def test_chunking_splits_oversized_paragraph(self):
+        chunks = relay.chunk_telegram_html("alpha beta gamma delta", 12)
+        self.assertEqual(chunks, ["alpha beta", "gamma delta"])
+        self.assertTrue(all(len(chunk) <= 12 for chunk in chunks))
 
 
 if __name__ == "__main__":
