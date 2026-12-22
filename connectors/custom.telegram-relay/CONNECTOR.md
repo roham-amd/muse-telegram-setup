@@ -28,12 +28,12 @@ python3 ~/workspace/custom-connectors/custom.telegram-relay/bin/relay.py teardow
 - `claim` atomically leases up to `--limit` pending updates (default 25). The response contains `claim_token` and `items`; all items in the batch share that token. If there is nothing to claim, `claim_token` is `null` and `items` is empty.
 - `ack --token TOKEN u:<update_id> [...]` marks processed claimed items `done`. It requires the `claim_token` from the claim that returned those keys. Only ack after handling is recorded in Telegram state and history.
 - `ack` and `fail` return HTTP 200 with authoritative per-key results: `results` lists each key's `outcome`, plus summary arrays (`acknowledged`/`already_done`/`rejected` for ack; `retried`/`dead`/`rejected` for fail); result items include the resulting `status`, and fail retries include `attempts` and `next_attempt_at`. Check the per-key entries rather than resending a whole batch. Rejections include `reason` such as `wrong_lease`, `not_found`, `invalid_key`, or `invalid_transition`; a stale claim token cannot ack or fail an item reclaimed by another run.
-- `fail --token TOKEN --error JSON u:<update_id> [...]` reports a processing error. `--error` must be a JSON object with string `code` and `message` and optional `retry_after` seconds. Permanent codes `invalid_payload`, `chat_not_found`, and `bot_blocked` dead-letter immediately; other errors retry with backoff until the maximum attempts, then dead-letter.
+- `fail --token TOKEN --error JSON u:<update_id> [...]` reports a processing error. `--error` must be a JSON object with string `code` and `message` and optional `retry_after` seconds and optional `retryable` boolean (the permanent allowlist and attempt cap govern dead-lettering; stored dead-letter errors have `retryable:false`). Permanent codes `invalid_payload`, `chat_not_found`, and `bot_blocked` dead-letter immediately; other errors retry with backoff until the maximum attempts, then dead-letter.
 - While the Worker pause flag is set, `claim` returns only the owner's private `/resume` and `/status` updates; other queued updates stay held until resume.
 
 ### Status and cache
 
-- `status` returns `schema_version`, `now`, and summaries for `queue`, `pause`, `outbound`, and `cache` counts and recent dead/uncertain items, without message payload text. Use it to diagnose backlog, retries, pause state, and dead items.
+- `status` returns `schema_version`, `now`, and summaries for `queue`, `pause`, `outbound`, `cache`, and `wake` (`{key_registered, last_wake_at}`), including counts and recent dead/uncertain items, without message payload text. Use it to diagnose backlog, retries, pause state, wake registration, and dead items.
 - `cache KEY --text TEXT [--reply-markup JSON] [--ttl-seconds N]` upserts a cached reply for `KEY` (lowercase letters, digits, `_`, `-`; max 40 characters). `--reply-markup` is a JSON object. `--ttl-seconds` is an integer from 60 to 604800 (default 86400); the response includes `expires_at`.
 
 ### Outbound queue
@@ -52,7 +52,7 @@ python3 ~/workspace/custom-connectors/custom.telegram-relay/bin/relay.py teardow
 ### Queue, setup, and teardown
 
 - `queue` is a read-only diagnostics view of non-done items with key, Telegram update, ack_message_id, received_at, status, attempts, and timestamps, ordered by update_id. The scheduled job uses `claim`, not `queue`.
-- `setup` asks the relay to set the Telegram webhook using its Cloudflare secrets. `teardown` deletes the webhook and restores direct Telegram polling as rollback.
+- `setup` asks the relay to set the Telegram webhook using its Cloudflare secrets; the response preserves Telegram's fields and adds `schema_version: 1`. `teardown` deletes the webhook and restores direct Telegram polling as rollback; its response likewise preserves Telegram's fields and adds `schema_version: 1`.
 - While the webhook is set, do not call Telegram `getUpdates`; it conflicts with webhook delivery.
 - On 403, first check the helper sent the credential and the custom User-Agent. Only reconnect with `credentials.request_api_access` and `"reconnect": true` when a request that carried the credential is still rejected. HTTP errors print JSON (`ok`, `status`, `error`) and exit nonzero.
 

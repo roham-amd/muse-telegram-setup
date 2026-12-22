@@ -15,7 +15,7 @@ cron maintenance, HTTP contracts, security model, and latency expectations.
 | --- | --- | --- |
 | Cloudflare Worker | [`relay/worker.js`](../relay/worker.js) | Single paste-deployable ES module with no imports. Verifies the Telegram webhook, enforces the owner lock, performs instant acknowledgements and cached-screen responses, owns the pause flag, serves queue/outbound/status APIs, delivers outbound text/edit messages to Telegram, and runs cron maintenance. |
 | D1 database (`DB`) | Created in the Cloudflare dashboard | Stores `settings`, `queue`, `outbound`, and `cache`. |
-| Telegram Bot API | `api.telegram.org` | Receives the webhook from the Worker, sends messages/edits, sets/deletes the webhook. |
+| Telegram Bot API | `api.telegram.org` | Delivers webhook updates to the Worker and receives messages/edits and `setWebhook`/`deleteWebhook` calls from the Worker. |
 | Relay connector helper | [`connectors/custom.telegram-relay/bin/relay.py`](../connectors/custom.telegram-relay/bin/relay.py) | Calls the Worker with the stored relay credential (`Authorization: Bearer`). Subcommands: `claim`, `ack`, `fail`, `status`, `cache`, `outbound text`, `outbound edit`, `outbound-status`, `wake-key`, `wake-key-clear`, `queue`, `setup`, `teardown`. |
 | Telegram bot connector helper | [`connectors/custom.telegram-bot/bin/telegram_bot.py`](../connectors/custom.telegram-bot/bin/telegram_bot.py) | Calls arbitrary Bot API methods, uploads files, and downloads files. Media (photos, documents, voice, audio, video) stays on this connector in v1.1. |
 | Muse skill | [`skill/telegram_bot_control/SKILL.md`](../skill/telegram_bot_control/SKILL.md) | Operating rules: owner lock, claim/ack/fail, outbound usage, pause mirroring, confirmations, cache, chat and group management. |
@@ -122,7 +122,9 @@ stateDiagram-v2
   stored error code is permanent; otherwise it returns to `pending` with
   `next_attempt_at = now + backoff(attempts)`, `last_error` set to
   `{code:"lease_expired", message:"Claim lease expired", retryable:true, at}`,
-  and its old claim token cleared. Dead rows keep the token for diagnostics.
+  and its old claim token cleared. Dead rows keep the token and prior error fields
+  for diagnostics, with `retryable` normalized to `false` when dead-lettered by
+  the attempt cap or a permanent code.
 - Claims use one atomic conditional `UPDATE ... RETURNING` over a subquery
   ordered by `update_id ASC`, limited by the request (`limit` 1–100, default 25).
   The update sets `status='claimed'`, a fresh per-call `claim_token`,
@@ -160,7 +162,9 @@ auth returns `403`. Top-level summaries:
   `next_attempt_at = now + retry_after` when a valid `retry_after` is supplied,
   or `now + backoff(attempts)` with jitter. Retries clear `claim_token`;
   retried results include `attempts` and `next_attempt_at`. Stored error is
-  `{code, message, retryable, at}`.
+  `{code, message, retryable, at}`; rows dead-lettered by a permanent code or
+  the attempt cap store `retryable:false`, while retryable pending rows store
+  `retryable:true`.
 
 Rejection reasons are `invalid_key` (malformed or duplicated in the batch),
 `not_found`, `wrong_lease` (missing or different token), and
@@ -214,7 +218,10 @@ multiplier, capped at 3600 seconds.
 
 Expired delivery leases follow the same ambiguity rule: a leased `text` becomes
 `uncertain` (`ambiguous_send`); a leased `edit` returns to `pending` with
-backoff/jitter, or `dead` at the attempt cap (`lease_expired`).
+backoff/jitter, or `dead` at the attempt cap (`lease_expired`, with
+`retryable:false` stored). Outbound rows dead-lettered by a permanent Telegram
+classification or the attempt cap normalize `error.retryable` to `false`; rows
+waiting to retry keep `retryable:true`.
 
 Limitations: text sends are at-least-once for definitive Telegram errors, and a
 Worker crash after Telegram accepted a message but before D1 recorded delivery
@@ -224,8 +231,10 @@ new idempotency key chosen by Muse or the user.
 
 ### 4.3 Sweeper notices and supersede race rules
 
-Cron never calls Telegram directly for card updates; it enqueues
-`origin='sweeper'` edit items through the outbound queue:
+Cron makes no direct Telegram calls for card updates outside the outbound
+queue: it enqueues `origin='sweeper'` edit items through the outbound queue, and
+the same outbound delivery path (run inline by `POST /outbound` or by cron for
+due items) delivers them to Telegram:
 
 - Stale notice: text "⏳ Still working on this — Muse hasn't finished yet. I'll
   update this card when it does." Idempotency key
@@ -274,8 +283,9 @@ stateDiagram-v2
   answered "Paused — queued" without editing the message. The first held owner
   update in an episode sends one "⏸ Paused — queued. Send /resume to continue."
   notice and sets `paused_notice_sent='1'` (one notice per episode, not per
-  message); held items keep `ack_message_id` null. `/status` and `/resume` are
-  the only claimable updates while paused.
+  message); held items keep `ack_message_id` null. `/status` (including the
+  `● Status` reply-keyboard label, which maps to command `status` at insert
+  time) and `/resume` are the only claimable updates while paused.
 - `/claim` returns `503` and claims nothing if reading the pause flag fails.
 - Sweeper: stale notices are skipped entirely while paused. After a resume,
   the entire stale-notice sweep is skipped while `resumed_at` is newer than
@@ -337,7 +347,8 @@ migration marker for already-v1 databases that predate `queue.dead_at`),
 `resumed_at`, `wake_key_hash` (64 lowercase hex SHA-256 of the optional wake
 key, written by `POST /wake-key` and cleared by `DELETE /wake-key`; absent until
 hook mode registration), and `wake_key_updated_at` (same timestamp as the last
-registration/clear).
+registration; `DELETE /wake-key` deletes both the hash and `wake_key_updated_at`
+rows).
 
 `queue`:
 
@@ -353,7 +364,7 @@ registration/clear).
 | `lease_expires_at` | TEXT | Claim lease expiry. |
 | `attempts` | INTEGER NOT NULL DEFAULT 0 | Incremented on each claim. |
 | `next_attempt_at` | TEXT | Earliest retry time for `pending`. |
-| `last_error` | TEXT | JSON `{code, message, retryable, at}`. |
+| `last_error` | TEXT | JSON `{code, message, retryable, at}`; `retryable:false` once dead-lettered by a permanent code or attempt cap. |
 | `acked_at` | TEXT | When acknowledged `done`. |
 | `dead_at` | TEXT | When moved to `dead`. |
 | `stale_notified_at` | TEXT | When the stale card notice was enqueued or skipped. |
@@ -361,7 +372,7 @@ registration/clear).
 | `wake_at` | TEXT | Last `/wake-check` wake marker for this row; set when `/wake-check` marks due pending work, and suppresses re-waking the same row within `WAKE_RETRY_SECONDS`. Null until a wake key is registered and `/wake-check` runs. |
 | `sender_id` | INTEGER | Sender id parsed at insert, used by the paused claim filter. |
 | `chat_type` | TEXT | Chat type parsed at insert. |
-| `command` | TEXT | Normalized lowercase command (trim, strip `@BotName`), or null. |
+| `command` | TEXT | Normalized lowercase command (trim, strip `@BotName`), `status` for the `● Status` reply-keyboard label, or null. |
 
 `outbound`:
 
@@ -385,7 +396,7 @@ registration/clear).
 | `attempts` | INTEGER NOT NULL DEFAULT 0 | Delivery attempts. |
 | `next_attempt_at` | TEXT | Scheduled retry time. |
 | `claim_token`, `claimed_at`, `lease_expires_at` | TEXT | Delivery lease (300 s). |
-| `error` | TEXT | Structured JSON error. |
+| `error` | TEXT | Structured JSON error; `retryable:false` when dead-lettered by a permanent Telegram classification or attempt cap. |
 | `telegram_message_id` | INTEGER | Returned message id when sent. |
 | `created_at`, `updated_at`, `delivered_at`, `dead_at` | TEXT | Timestamps. |
 
@@ -435,22 +446,26 @@ Auth model:
 - `POST /telegram`: Telegram secret header
   `X-Telegram-Bot-Api-Secret-Token: <WEBHOOK_SECRET>`; mismatch returns `403`.
 - Every other endpoint: `Authorization: Bearer <RELAY_API_KEY>`; missing or
-  wrong returns `403` plain `forbidden`. The one exception is
+  wrong returns `403` plain `forbidden`. Bearer comparison is constant-time and
+  fails closed when `RELAY_API_KEY` is missing or empty (for example,
+  `Authorization: Bearer undefined` is rejected). The one exception is
   `POST /wake-check`, which is authenticated only by the raw wake key in the
   `X-Muse-Wake-Key` header (no bearer token); its 403/503 errors are JSON
-  `apiError` envelopes.
-- JSON API responses include `schema_version: 1` and ISO 8601 UTC timestamps,
-  except `/setup` and `/teardown`, which pass through Telegram's response JSON
-  as-is. Error envelopes for management endpoints are
-  `{schema_version:1, ok:false, error:{code, message}}` (the `/cache` 400 uses
-  `{schema_version, ok:false, error:"invalid cache payload"}`).
+  `apiError` envelopes. A missing or empty wake-key header is rejected with JSON
+  403 before `ensureSchema` or any D1 access.
+- JSON API responses include `schema_version: 1` and ISO 8601 UTC timestamps.
+  `/setup` and `/teardown` return Telegram's response fields unchanged and add
+  `schema_version: 1`; if Telegram returns no object body, they return
+  `{ok:false, schema_version:1}` safely. Error envelopes for management
+  endpoints are `{schema_version:1, ok:false, error:{code, message}}` (the
+  `/cache` 400 uses `{schema_version, ok:false, error:"invalid cache payload"}`).
 
 | Method and path | Auth | Purpose |
 | --- | --- | --- |
 | `GET /health` | none | Minimal health check with `schema_version`. |
 | `POST /telegram` | Telegram secret header | Webhook intake: owner lock, insert-first dedupe, instant ack/cache, pause toggle and notices. Non-owner private senders get "This is a private bot." and are never queued. |
-| `POST /setup` | Bearer | Calls Telegram `setWebhook` to `${origin}/telegram` with the secret and allowed updates; returns Telegram's response JSON. |
-| `POST /teardown` | Bearer | Calls Telegram `deleteWebhook`; returns Telegram's response JSON. |
+| `POST /setup` | Bearer | Calls Telegram `setWebhook` to `${origin}/telegram` with the secret and allowed updates; returns Telegram's response fields with `schema_version:1` added (or `{ok:false, schema_version:1}` if Telegram returns no object body). |
+| `POST /teardown` | Bearer | Calls Telegram `deleteWebhook`; returns Telegram's response fields with `schema_version:1` added (or `{ok:false, schema_version:1}` if Telegram returns no object body). |
 | `GET /queue` | Bearer | Diagnostics only. Returns non-done items (all statuses with `?include_done=1`), ordered by `update_id`, limit 100, with `key`, `update`, `ack_message_id`, `received_at`, `status`, `attempts`, and timestamps/errors. Not used by the scheduled job. |
 | `POST /claim` | Bearer | Lease pending items. Optional `{limit?: 1..100}` (default 25). Reaps expired leases; honors pause filter; returns `schema_version`, `claim_token`, `lease_expires_at`, `items`. `503 pause_state_unavailable` on pause-flag read failure. |
 | `POST /ack` | Bearer | Body `{keys: [1..100], claim_token}`. Fenced transition to `done`; HTTP 200 per-key results (`acknowledged`, `already_done`, `rejected`, `results`). Malformed body → 400. |
@@ -458,10 +473,10 @@ Auth model:
 | `POST /cache` | Bearer | Body `{key, text, reply_markup?, ttl_seconds?}`; upserts cache with `expires_at = now + ttl_seconds`. Response `{schema_version, ok:true, expires_at}`; invalid payload → 400. |
 | `POST /outbound` | Bearer | Body with `idempotency_key` (≤200 chars), `type` (`text`/`edit`), `text` (1–4096), optional `chat_id`, `parse_mode`, `reply_markup`, `reply_to_message_id`, `correlation_id`, `message_id` (required for edit). Inserts, supersedes older pending edits, attempts immediate delivery, returns `{schema_version, ok:true, duplicate, item}`. Media types → 400 `media_via_connector`. |
 | `GET /outbound?idempotency_key=...` | Bearer | Returns `{schema_version, ok:true, item}` or 404 `not_found`; missing/too-long key → 400 `invalid_idempotency_key`. |
-| `GET /status` | Bearer | Operational summary without message text: `now`; `queue` counts (`pending`, `claimed`, `dead`, `done_retained`, `oldest_pending_age_seconds`, `due_retries`, `stale_notified`, up to 10 `dead_items`); `pause` (`paused`, `paused_since`, `held`); `outbound` counts (`pending`, `delivered`, `dead`, `superseded`, `uncertain`, up to 10 recent dead/uncertain `dead_items`); `cache` (`keys`, `expired`); `wake` (`key_registered` from the stored wake key hash, `last_wake_at` from `MAX(queue.wake_at)`). |
+| `GET /status` | Bearer | Operational summary without message text: `now`; `queue` counts (`pending`, `claimed`, `dead`, `done_retained`, `oldest_pending_age_seconds`, `due_retries`, `stale_notified`, up to 10 `dead_items`); `pause` (`paused`, `paused_since`, `held`); `outbound` counts (`pending`, `delivered`, `dead`, `superseded`, `uncertain`, up to 10 recent dead/uncertain `dead_items`); `cache` (`keys`, `expired`); `wake` (`key_registered` from the stored wake key hash, `last_wake_at` from `MAX(queue.wake_at)`). Queue dead items have `{key, dead_at, error, attempts}` and outbound dead items have `{idempotency_key, dead_at, error, attempts}`; the queue item's parsed error is exposed as `error` (not `last_error`), matching the implementation and plan. |
 | `POST /wake-key` | Bearer | Body `{hash}`: exactly 64 lowercase hex SHA-256 characters. Stores `settings.wake_key_hash` and `settings.wake_key_updated_at`; returns `{schema_version, ok:true}`. Invalid body → 400 `invalid_body`; invalid hash → 400 `invalid_hash`. |
 | `DELETE /wake-key` | Bearer | Clears `wake_key_hash` and `wake_key_updated_at` (revocation/rotation); returns `{schema_version, ok:true}`. |
-| `POST /wake-check` | `X-Muse-Wake-Key: <raw wake key>` only | Hashes the presented key and compares to the stored hash in constant time. Missing stored hash, missing header, or mismatch → JSON 403 `forbidden`. On match: reaps expired leases, reads pause state (503 `pause_state_unavailable` fails closed with no wake update), then atomically marks up to 100 due pending items (not attempted to max, due `next_attempt_at`, not woken within `WAKE_RETRY_SECONDS`, honoring the paused filter) with `wake_at = now`. Returns only `{schema_version, wake:true|false}`; never message content, counts, claim, or ack. |
+| `POST /wake-check` | `X-Muse-Wake-Key: <raw wake key>` only | Missing/empty header returns JSON 403 `forbidden` before schema/D1 work. Otherwise hashes the presented key and compares to the stored hash in constant time; missing stored hash or mismatch returns JSON 403 `forbidden`. On match: reaps expired leases, reads pause state (503 `pause_state_unavailable` fails closed with no wake update), then atomically marks up to 100 due pending items (not attempted to max, due `next_attempt_at`, not woken within `WAKE_RETRY_SECONDS`, honoring the paused filter) with `wake_at = now`. Returns only `{schema_version, wake:true|false}`; never message content, counts, claim, or ack. |
 
 Outbound item JSON fields: `id`, `idempotency_key`, `correlation_id`, `type`,
 `status`, `outcome`, `origin`, `supersede_key`, `attempts`, `error`,
@@ -594,7 +609,8 @@ Phase 0 was run as a throwaway hook in Muse (5 real wakes). The hook was
 removed afterwards (`hooks.list` empty), along with the key, marker, and temp
 files; repo, jobs, connectors, and credentials were untouched.
 
-Runtime contract:
+Runtime contract (observed in the Phase 0 spike; setup-time verification items
+are called out):
 
 - Hook scripts are bash (`set -euo pipefail`, source `$HATCH_HOOK_RUNTIME`),
   run with cwd `/home/hatch/workspace`, `argc 0`, a stdin pipe (no documented
@@ -610,6 +626,12 @@ Runtime contract:
 - `hooks.*` tools were available in the main Muse chat but not in the Telegram
   poll scheduled worker, so hook registration must run from a Muse surface that
   exposes `hooks.*`.
+- Setup-time verification: Phase 0 only confirmed that `hooks.dry_run` exists
+  and that hook state writes are skipped on dry runs. The exact dry-run
+  environment variable name/values (`HATCH_HOOK_DRY_RUN` in the template) and
+  the runtime helper argument signatures (`silent <reason> <payload>`,
+  `wake <reason> <payload>`, `log <message>`) were not confirmed; verify them
+  when running `hooks.dry_run` during setup.
 
 Permissions:
 
@@ -678,17 +700,24 @@ No-go does not apply.
   or alter queue rows beyond `wake_at`, and is rejected everywhere else.
 - **Hook script template.** `templates/muse-queue-wake.sh` is bash
   (`set -euo pipefail`, `source "$HATCH_HOOK_RUNTIME"`) with a `YOUR_WORKER_HOST`
-  placeholder. It reads `~/workspace/telegram-bot/wake.key`, strips CR/LF,
-  never echoes/logs the key, and sends the header through a curl stdin config
-  (`-K -`) with `--proto '=https' --connect-timeout 2 --max-time 4`, so the key
-  is not in curl argv. A response matching `"wake":true` calls the runtime
+  placeholder. It reads `~/workspace/telegram-bot/wake.key`, strips all
+  whitespace to match the relay helper's stripped-file hash, validates that the
+  key uses header-safe characters before use, never echoes/logs the key, and
+  sends the header through a curl stdin config (`-K -`) with
+  `--proto '=https' --connect-timeout 2 --max-time 4`, so the key is not in curl
+  argv. A response matching `"wake":true` calls the runtime
   `wake "work-waiting" '{"wake":true}'`; otherwise it calls `silent` (reasons
-  `no-work`, `damped`, `dry-run`, `no-key`, `not-configured`, or
+  `no-work`, `damped`, `dry-run`, `no-key`, `bad-key`, `not-configured`, or
   `wake-check-failed`). Network/curl/non-2xx failures log a short non-secret
   message, return `silent`, and retry on the next 5-second poll. Missing key
-  file returns `silent` without calling the Worker. With `HATCH_HOOK_DRY_RUN=1`
-  it returns `silent` (`dry-run`) without calling the Worker or updating state,
-  so a dry run does not consume the Worker's `wake_at` marker.
+  file returns `silent` without calling the Worker. A local state-write failure
+  logs a short non-secret stderr note and still returns `wake`. When the runtime
+  sets `HATCH_HOOK_DRY_RUN` to `1`, `true`, or `yes` (case-insensitive; confirm
+  the env var name/semantics in `hooks.dry_run` during setup), it returns
+  `silent` (`dry-run`) without calling the Worker or updating state, so a dry
+  run does not consume the Worker's `wake_at` marker. The `silent`/`wake` helper
+  signatures are likewise setup-time verification items (Phase 0 confirmed
+  `hooks.dry_run` exists and state writes are skipped on dry runs).
 - **Burst damping.** Before calling `/wake-check`, the script checks a local
   timestamp in `$HATCH_HOOK_STATE_DIR/queue-wake-last-wake` (fallback
   `~/.muse-queue-wake/`) and returns `silent` (`damped`) when less than

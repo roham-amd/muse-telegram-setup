@@ -40,6 +40,17 @@ test("paused claim SQL returns only owner /resume and /status beyond backlog lim
   assert.ok(resumed.data.items.some(i => i.update_id === 31));
 });
 
+test("paused claim includes owner private ● Status label and stores status command", async (t) => {
+  const h = createHarness(); t.after(() => h.close()); await h.ensureSchema();
+  await h.webhook(upd(1, "/pause"));
+  await h.webhook(upd(2, "hello"));
+  await h.webhook(upd(3, "● Status"));
+  const row = (await h.query("SELECT command FROM queue WHERE update_id=3"))[0];
+  assert.equal(row.command, "status");
+  const claimed = await h.api("POST", "/claim", { body: { limit: 25 } });
+  assert.deepEqual(claimed.data.items.map(i => i.update_id), [3]);
+});
+
 test("claim fails closed 503 when pause flag read fails", async (t) => {
   const h = createHarness(); t.after(() => h.close()); await h.ensureSchema();
   await h.webhook(upd(1, "hello"));

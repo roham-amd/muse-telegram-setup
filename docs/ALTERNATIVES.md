@@ -74,7 +74,10 @@ wake-key exception. Hook mode remains opt-in and off by default: the one-minute
 scheduled job stays the default unless the owner registers a wake key and
 enables the hook. Hook registration requires a `hooks.*`-capable Muse surface,
 and setup verifies HTTPS reachability from the hook script to the Worker
-because Phase 0 did not test it.
+because Phase 0 did not test it. Phase 0 confirmed `hooks.dry_run` exists and
+skips hook state writes; the runtime helper argument signatures and the
+dry-run environment variable name/semantics also remain setup-time verification
+items.
 
 ## 4. Other rejected v1.1 options (summary)
 

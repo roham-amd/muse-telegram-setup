@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHarness } from "./helpers/worker-harness.mjs";
+import { enqueueSweeperEdit } from "../relay/worker.js";
 
 const seedQueue = (h, o) => h.exec(
   "INSERT INTO queue (update_id,payload,ack_message_id,received_at,status) VALUES (?,?,?,?,?)",
@@ -72,8 +73,48 @@ test("due outbound retry hits the attempt cap and dead-letters", async (t) => {
   assert.equal(r.data.item.status, "pending"); assert.equal(r.data.item.attempts, 1);
   h.exec("UPDATE outbound SET next_attempt_at='2000-01-01T00:00:00.000Z' WHERE idempotency_key='cap'");
   await h.scheduled();
-  const dead = (await h.query("SELECT status, attempts, dead_at FROM outbound WHERE idempotency_key='cap'"))[0];
+  const dead = (await h.query("SELECT status, attempts, dead_at, error FROM outbound WHERE idempotency_key='cap'"))[0];
   assert.equal(dead.status, "dead"); assert.equal(dead.attempts, 2); assert.ok(dead.dead_at);
+  const deadError = JSON.parse(dead.error);
+  assert.equal(deadError.code, "telegram_server_error");
+  assert.equal(deadError.retryable, false);
+});
+
+test("expired outbound edit lease at attempt cap dead-letters with retryable false", async (t) => {
+  const h = createHarness({ OUTBOUND_MAX_ATTEMPTS: "1" }); t.after(() => h.close()); await h.ensureSchema();
+  h.exec("INSERT INTO outbound (id,idempotency_key,type,chat_id,message_id,text,status,origin,supersede_key,created_at,updated_at,claim_token,lease_expires_at,attempts) VALUES ('lease-cap','lease-cap','edit','42',901,'x','pending','api','card:42:901','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z','tok','2000-01-01T00:00:00.000Z',1)");
+  await h.scheduled();
+  const row = (await h.query("SELECT status, error FROM outbound WHERE id='lease-cap'"))[0];
+  assert.equal(row.status, "dead");
+  const err = JSON.parse(row.error);
+  assert.equal(err.code, "lease_expired");
+  assert.equal(err.retryable, false);
+});
+
+test("sweeper edit defers when blocking API edit transitions before fallback SELECT", async (t) => {
+  const h = createHarness(); t.after(() => h.close()); await h.ensureSchema();
+  const nowIso = new Date().toISOString();
+  h.exec("INSERT INTO outbound (id,idempotency_key,type,chat_id,message_id,text,status,origin,supersede_key,created_at,updated_at,next_attempt_at) VALUES ('api-race','api-race','edit','42',777,'result','pending','api','card:42:777',?,?,'2999-01-01T00:00:00.000Z')", nowIso, nowIso);
+  const originalBatch = h.env.DB.batch.bind(h.env.DB);
+  let removed = false;
+  h.env.DB.batch = async (statements) => {
+    const res = await originalBatch(statements);
+    if (!removed) {
+      removed = true;
+      h.exec("DELETE FROM outbound WHERE id='api-race'");
+    }
+    return res;
+  };
+  const params = {
+    idempotencyKey: "sweep:stale:42:777",
+    chatId: "42",
+    messageId: 777,
+    text: "stale",
+    nowIso,
+  };
+  assert.equal(await enqueueSweeperEdit(h.env, params), "deferred");
+  assert.equal((await h.query("SELECT COUNT(*) n FROM outbound WHERE idempotency_key='sweep:stale:42:777'"))[0].n, 0);
+  assert.equal(await enqueueSweeperEdit(h.env, params), "enqueued");
 });
 
 test("maintenance stays within the 50-subrequest budget at capped backlog", async (t) => {

@@ -56,6 +56,30 @@ const wakeCall = async (h, headers = {}) => {
   return { status: res.status, data };
 };
 
+test("bearer auth fails closed when RELAY_API_KEY is missing or empty", async (t) => {
+  for (const key of [undefined, ""]) {
+    const h = createHarness({ RELAY_API_KEY: key });
+    t.after(() => h.close());
+    await h.ensureSchema();
+    for (const token of ["undefined", "", "relay-key"]) {
+      const res = await h.api("GET", "/status", { token });
+      assert.equal(res.status, 403, `expected 403 for RELAY_API_KEY=${String(key)} token=${JSON.stringify(token)}`);
+    }
+    assert.equal((await h.api("GET", "/status", { token: null })).status, 403);
+  }
+});
+
+test("wake-check missing or empty header returns 403 before schema or D1 work", async (t) => {
+  const h = createHarness(); t.after(() => h.close());
+  for (const headers of [{}, { "X-Muse-Wake-Key": "" }]) {
+    const res = await wakeCall(h, headers);
+    assert.equal(res.status, 403);
+    assert.equal(res.data.schema_version, 1);
+    assert.equal(res.data.error.code, "forbidden");
+  }
+  assert.equal(h.query("SELECT COUNT(*) n FROM sqlite_master WHERE type='table'")[0].n, 0);
+});
+
 test("wake key registration/auth and wake-check once-per-window semantics", async (t) => {
   const h = createHarness(); t.after(() => h.close()); await h.ensureSchema();
   await h.webhook(upd(1));

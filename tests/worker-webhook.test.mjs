@@ -48,3 +48,21 @@ test("menu callback edits cached screen; expired cache and invalid /cache reject
   assert.equal((await h.api("POST", "/cache", { body: { key: "Bad Key", text: "x" } })).status, 400);
   assert.equal((await h.api("POST", "/cache", { body: { key: "tasks", text: "x", ttl_seconds: 1 } })).status, 400);
 });
+
+test("/setup and /teardown preserve Telegram response fields and add schema_version", async (t) => {
+  const h = createHarness(); t.after(() => h.close()); await h.ensureSchema();
+  h.onTelegram = (method) => method === "setWebhook"
+    ? { status: 200, body: { ok: true, result: true, description: "Webhook was set" } }
+    : { status: 200, body: { ok: true, result: true, description: "Webhook was deleted" } };
+  const setup = await h.api("POST", "/setup", { body: {} });
+  assert.equal(setup.status, 200);
+  assert.deepEqual(setup.data, { ok: true, result: true, description: "Webhook was set", schema_version: 1 });
+  assert.equal(h.telegramCalls.find(c => c.method === "setWebhook").params.url, "https://relay.test/telegram");
+  const teardown = await h.api("POST", "/teardown", { body: {} });
+  assert.equal(teardown.status, 200);
+  assert.deepEqual(teardown.data, { ok: true, result: true, description: "Webhook was deleted", schema_version: 1 });
+  h.onTelegram = () => { throw new TypeError("fetch failed"); };
+  const failed = await h.api("POST", "/setup", { body: {} });
+  assert.equal(failed.status, 200);
+  assert.deepEqual(failed.data, { ok: false, schema_version: 1 });
+});

@@ -71,8 +71,10 @@ trigger is Muse's unverified hook mechanism.
 7. **Run cron maintenance from `scheduled()`.** A one-minute Cloudflare Cron
    Trigger reaps expired queue/outbound leases, delivers due outbound items
    within a fixed subrequest budget, enqueues stale/dead card notices through
-   the outbound queue (never direct Telegram edits from cron), and purges
-   retained rows and expired cache.
+   the outbound queue, and purges retained rows and expired cache. Cron makes
+   no direct Telegram card-update calls outside the outbound queue; sweeper
+   edits are enqueued as outbound items and delivered through the same
+   outbound delivery path (as are due retries).
 
 ## Consequences
 
@@ -95,7 +97,11 @@ trigger is Muse's unverified hook mechanism.
 
 - Without the hook, pickup still waits for the next one-minute scheduled run.
 - The Worker cannot make remote calls to Muse; any faster wake depends on an
-  external, unverified hook and may be slower than the one-minute job.
+  external hook that is opt-in and off by default, and may be slower than the
+  one-minute job. Hook registration requires a `hooks.*`-capable surface;
+  HTTPS reachability from the hook, the runtime helper argument signatures, and
+  the dry-run environment variable name/semantics remain setup-time verification
+  (Phase 0 confirmed `hooks.dry_run` exists and skips hook state writes).
 - Text sends are at-least-once for definitive Telegram errors; ambiguous
   network failures park as `uncertain` and need an explicit new send, and a
   Worker crash between Telegram accepting a message and D1 recording delivery

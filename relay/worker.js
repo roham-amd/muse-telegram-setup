@@ -67,6 +67,13 @@ export function normalizeCommand(text) {
   return bare || null;
 }
 
+export function commandForText(text) {
+  const command = normalizeCommand(text);
+  if (command) return command;
+  if (typeof text === "string" && text.trim().toLowerCase() === "● status") return "status";
+  return null;
+}
+
 const SCREEN_LABELS = new Map([
   ["📅 today", "today"],
   ["✓ tasks", "tasks"],
@@ -194,11 +201,21 @@ async function sha256Hex(text) {
   return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join("");
 }
 
-function constantTimeHexEqual(a, b) {
-  if (typeof a !== "string" || typeof b !== "string" || a.length !== b.length) return false;
-  let diff = 0;
-  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+function constantTimeStringEqual(a, b) {
+  if (typeof a !== "string" || typeof b !== "string") return false;
+  const maxLength = Math.max(a.length, b.length);
+  let diff = a.length ^ b.length;
+  for (let i = 0; i < maxLength; i++) {
+    const aCode = i < a.length ? a.charCodeAt(i) : 0;
+    const bCode = i < b.length ? b.charCodeAt(i) : 0;
+    diff |= aCode ^ bCode;
+  }
   return diff === 0;
+}
+
+function telegramPassthroughJson(result) {
+  const base = result && typeof result === "object" && !Array.isArray(result) ? { ...result } : { ok: false };
+  return { ...base, schema_version: API_SCHEMA_VERSION };
 }
 
 async function readJsonObjectBody(req) {
@@ -374,12 +391,13 @@ async function readOutboundItem(env, id) {
 async function finalizeRetryableOutbound(env, row, claimToken, error, retryAfterSeconds, maxAttempts, baseMs, nowIso) {
   const errorJson = JSON.stringify(error);
   if (row.attempts >= maxAttempts) {
+    const deadErrorJson = JSON.stringify({ ...error, retryable: false });
     await env.DB.prepare(
       `UPDATE outbound
        SET status = 'dead', dead_at = ?, error = ?, updated_at = ?,
            claim_token = NULL, lease_expires_at = NULL, next_attempt_at = NULL
        WHERE id = ? AND status = 'pending' AND claim_token = ?`
-    ).bind(nowIso, errorJson, nowIso, row.id, claimToken).run();
+    ).bind(nowIso, deadErrorJson, nowIso, row.id, claimToken).run();
   } else {
     const nextAttemptAt = retryAfterSeconds !== null && retryAfterSeconds !== undefined
       ? new Date(baseMs + retryAfterSeconds * 1000).toISOString()
@@ -555,12 +573,15 @@ export async function reapExpiredQueueLeases(env, nowIso = new Date().toISOStrin
     const storedError = parseJsonOrNull(row.last_error);
     const permanent = Boolean(storedError && PERMANENT_ERROR_CODES.has(storedError.code));
     if (row.attempts >= maxAttempts || permanent) {
-      // Dead rows keep their claim token and prior error for diagnostics/retention.
+      // Dead rows keep their claim token and prior error fields, with retryable normalized false.
+      const deadErrorJson = storedError
+        ? JSON.stringify({ ...storedError, retryable: false })
+        : row.last_error;
       statements.push(env.DB.prepare(
         `UPDATE queue
-         SET status = 'dead', dead_at = ?, lease_expires_at = NULL, next_attempt_at = NULL
+         SET status = 'dead', dead_at = ?, last_error = ?, lease_expires_at = NULL, next_attempt_at = NULL
          WHERE update_id = ? AND status = 'claimed' AND claim_token IS ?`
-      ).bind(nowIso, row.update_id, row.claim_token));
+      ).bind(nowIso, deadErrorJson, row.update_id, row.claim_token));
     } else {
       statements.push(env.DB.prepare(
         `UPDATE queue
@@ -889,12 +910,13 @@ async function reapExpiredOutboundLeases(env, nowIso, nowMs) {
         at: nowIso,
       };
       if (row.attempts >= outboundMaxAttempts) {
+        const deadError = { ...error, retryable: false };
         statements.push(env.DB.prepare(
           `UPDATE outbound
            SET status = 'dead', dead_at = ?, error = ?, updated_at = ?,
                claim_token = NULL, lease_expires_at = NULL, next_attempt_at = NULL
            WHERE id = ? AND status = 'pending' AND claim_token = ?`
-        ).bind(nowIso, JSON.stringify(error), nowIso, row.id, row.claim_token));
+        ).bind(nowIso, JSON.stringify(deadError), nowIso, row.id, row.claim_token));
       } else {
         statements.push(env.DB.prepare(
           `UPDATE outbound
@@ -957,7 +979,9 @@ export async function enqueueSweeperEdit(env, { idempotencyKey, chatId, messageI
   if (fallback?.has_key) return "skipped";
   if (fallback?.has_delivered) return "skipped";
   if (fallback?.has_pending) return "deferred";
-  return "skipped";
+  // The blocking API edit may have transitioned between the batch and this
+  // SELECT (or the insert was otherwise ignored); defer so the next cron run retries.
+  return "deferred";
 }
 
 async function processStaleNotices(env, nowIso, nowMs, staleAfterSeconds) {
@@ -1214,7 +1238,7 @@ export default {
       await ensureSchema(env);
 
       const messageText = update.message?.text ?? "";
-      const command = normalizeCommand(messageText);
+      const command = commandForText(messageText);
       const inserted = await env.DB.prepare(
         `INSERT OR IGNORE INTO queue (update_id, payload, received_at, status, sender_id, chat_type, command)
          VALUES (?, ?, ?, 'pending', ?, ?, ?)`
@@ -1342,17 +1366,17 @@ export default {
 
     // Wake hook: authenticated only by the raw wake key, never the relay API key.
     if (req.method === "POST" && url.pathname === "/wake-check") {
-      await ensureSchema(env);
       const presented = req.headers.get("X-Muse-Wake-Key");
+      if (typeof presented !== "string" || presented.length === 0) {
+        return apiError(403, "forbidden", "Forbidden");
+      }
+      await ensureSchema(env);
       const storedHash = await getSetting(env, "wake_key_hash");
-      if (
-        typeof presented !== "string" || presented.length === 0 ||
-        typeof storedHash !== "string" || !WAKE_KEY_HASH_RE.test(storedHash)
-      ) {
+      if (typeof storedHash !== "string" || !WAKE_KEY_HASH_RE.test(storedHash)) {
         return apiError(403, "forbidden", "Forbidden");
       }
       const presentedHash = await sha256Hex(presented);
-      if (!constantTimeHexEqual(presentedHash, storedHash)) {
+      if (!constantTimeStringEqual(presentedHash, storedHash)) {
         return apiError(403, "forbidden", "Forbidden");
       }
 
@@ -1390,7 +1414,11 @@ export default {
     }
 
     // Muse pickup and setup: authenticated with the relay API key.
-    const authed = req.headers.get("Authorization") === `Bearer ${env.RELAY_API_KEY}`;
+    const expectedRelayKey = env.RELAY_API_KEY;
+    const authHeader = req.headers.get("Authorization");
+    const authed = typeof expectedRelayKey === "string" && expectedRelayKey.length > 0 &&
+      typeof authHeader === "string" &&
+      constantTimeStringEqual(authHeader, `Bearer ${expectedRelayKey}`);
     if (!authed) return new Response("forbidden", { status: 403 });
 
     if (req.method === "POST" && url.pathname === "/wake-key") {
@@ -1420,11 +1448,11 @@ export default {
         allowed_updates: ["message", "edited_message", "callback_query", "my_chat_member", "message_reaction"],
         drop_pending_updates: false,
       });
-      return Response.json(result);
+      return Response.json(telegramPassthroughJson(result));
     }
     if (req.method === "POST" && url.pathname === "/teardown") {
       const result = await tg(env, "deleteWebhook", { drop_pending_updates: false });
-      return Response.json(result);
+      return Response.json(telegramPassthroughJson(result));
     }
     if (req.method === "GET" && url.pathname === "/queue") {
       await ensureSchema(env);
@@ -1605,6 +1633,7 @@ export default {
         at: nowIso,
       };
       const normalizedErrorJson = JSON.stringify(normalizedError);
+      const deadErrorJson = JSON.stringify({ ...normalizedError, retryable: false });
       const validIds = entries.filter(e => e.valid).map(e => e.id);
       let rowsById = new Map();
       if (validIds.length > 0) {
@@ -1636,7 +1665,7 @@ export default {
                 `UPDATE queue
                  SET status = 'dead', dead_at = ?, last_error = ?, lease_expires_at = NULL, next_attempt_at = NULL
                  WHERE update_id = ? AND status = 'claimed' AND claim_token = ?`
-              ).bind(nowIso, normalizedErrorJson, entry.id, claimToken),
+              ).bind(nowIso, deadErrorJson, entry.id, claimToken),
             });
           } else {
             const nextAttemptAt = retryAfter !== null

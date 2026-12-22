@@ -5,5 +5,7 @@
   "authorized_chat_id": 0,
   "next_update_offset": 0,
   "last_handled_update_id": 0,
-  "handled_update_ids": []
+  "handled_update_ids": [],
+  "paused": false,
+  "paused_since": null
 }

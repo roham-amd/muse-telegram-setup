@@ -105,8 +105,10 @@ By default Muse polls the relay on a one-minute scheduled job. Optionally, you c
 - **Security:** the hook has no connector credentials; the Worker stores only the wake key's SHA-256 hash in D1, the raw key lives in a mode-600 `~/workspace/telegram-bot/wake.key` file, and `/wake-check` returns only `{schema_version, wake}` — no message content, counts, claim, or ack. See [`SECURITY.md`](SECURITY.md) "Wake key exception".
 - **Cost and risk:** 5-second polling is 17,280 Worker requests/day (~17.3% of the free 100,000/day quota) before other traffic; silent polls start no agent turns. Phase 0 latency and burst risk are in the table above; the template damps bursts using local hook state updated only on `"wake":true`.
 - **Tradeoff:** approval notices may arrive up to 15 minutes late in hook mode because the backstop job runs every 15 minutes.
-- **Registration:** `hooks.*` tools are available in the main Muse chat, not in the Telegram poll scheduled worker.
+- **Registration:** `hooks.*` tools are available in the main Muse chat, not in the Telegram poll scheduled worker. Phase 0 confirmed `hooks.dry_run` exists and that hook state writes are skipped on dry runs; HTTPS reachability from the hook, the runtime helper argument signatures, and the dry-run environment variable name/semantics remain setup-time verification.
 - **Setup and rollback:** key generation, hash-only registration, reachability check, `hooks.add`/`dry_run`/`enable`, and rollback (`hooks.disable`/`remove`, `relay.py wake-key-clear`, restore the one-minute job) are in [`SETUP.md`](SETUP.md) "Optional hook mode". The Phase 0 spike result and decision are in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) section 12.
+
+### Components
 
 | Component | Path | Responsibility |
 | --- | --- | --- |

@@ -24,6 +24,7 @@ test("claim is exclusive, ordered, and lease expiry retries with backoff then de
   await h.api("POST", "/claim", { body: {} });
   const dead = (await h.query("SELECT status, last_error FROM queue WHERE update_id=1"))[0];
   assert.equal(dead.status, "dead"); assert.equal(JSON.parse(dead.last_error).code, "lease_expired");
+  assert.equal(JSON.parse(dead.last_error).retryable, false);
 });
 
 test("ack is fenced by claim token, partial success is 200 with reasons, retry is already_done", async (t) => {
@@ -62,7 +63,9 @@ test("fail uses permanent allowlist, retry_after, and per-key resulting state", 
     error: { code: "chat_not_found", message: "no chat", retryable: true }
   }});
   assert.equal(res.data.results.every(r => r.outcome === "dead"), true);
-  assert.equal((await h.query("SELECT status FROM queue WHERE update_id=20"))[0].status, "dead");
+  const permanentDead = (await h.query("SELECT status, last_error FROM queue WHERE update_id=20"))[0];
+  assert.equal(permanentDead.status, "dead");
+  assert.equal(JSON.parse(permanentDead.last_error).retryable, false);
 
   await h.webhook(upd(22)); await h.webhook(upd(23));
   const c = (await h.api("POST", "/claim", { body: {} })).data;
@@ -73,6 +76,29 @@ test("fail uses permanent allowlist, retry_after, and per-key resulting state", 
   const r2 = await h.api("POST", "/fail", { body: { keys: ["u:23"], claim_token: c.claim_token, error: { code: "temporary", message: "oops", retryable: false } } });
   assert.equal(r2.data.results[0].outcome, "retried"); // retryable:false is not trusted
   assert.equal(r2.data.results[0].status, "pending");
+});
+
+test("attempt-cap /fail dead-letters with retryable false while retries keep retryable true", async (t) => {
+  const h = createHarness({ MAX_ATTEMPTS: "2" }); t.after(() => h.close()); await h.ensureSchema();
+  await h.webhook(upd(40));
+  const c1 = (await h.api("POST", "/claim", { body: {} })).data;
+  const r1 = await h.api("POST", "/fail", { body: {
+    keys: ["u:40"], claim_token: c1.claim_token, error: { code: "temporary", message: "oops" },
+  } });
+  assert.equal(r1.data.results[0].outcome, "retried");
+  const retried = (await h.query("SELECT status, last_error FROM queue WHERE update_id=40"))[0];
+  assert.equal(retried.status, "pending");
+  assert.equal(JSON.parse(retried.last_error).retryable, true);
+  h.exec("UPDATE queue SET next_attempt_at='2000-01-01T00:00:00.000Z' WHERE update_id=40");
+  const c2 = (await h.api("POST", "/claim", { body: {} })).data;
+  const r2 = await h.api("POST", "/fail", { body: {
+    keys: ["u:40"], claim_token: c2.claim_token, error: { code: "temporary", message: "oops" },
+  } });
+  assert.equal(r2.data.results[0].outcome, "dead");
+  const row = (await h.query("SELECT status, last_error FROM queue WHERE update_id=40"))[0];
+  assert.equal(row.status, "dead");
+  const err = JSON.parse(row.last_error);
+  assert.equal(err.code, "temporary"); assert.equal(err.retryable, false);
 });
 
 test("GET /queue stays a read-only diagnostics view with auth", async (t) => {
