@@ -141,6 +141,6 @@ The Worker fast path handles normal session actions without AI. Use the instruct
 
 ## Available connectors
 
-- [Telegram Bot](~/workspace/custom-connectors/custom.telegram-bot/CONNECTOR.md) for Bot API calls, uploads, and downloads.
+- `~/workspace/custom-connectors/custom.telegram-bot/CONNECTOR.md` for Bot API calls, uploads, and downloads.
 
 - Use `muse.connector_search` to find other connectors and `muse.skill_search` to find related skills.

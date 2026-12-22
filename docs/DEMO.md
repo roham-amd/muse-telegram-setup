@@ -28,7 +28,7 @@ secrets, `* * * * *` Cron Trigger, and `relay.py setup`:
 python3 ~/workspace/custom-connectors/custom.telegram-relay/bin/relay.py doctor
 ```
 
-Expected JSON has `worker_version: "1.0.0"`, `ok: true`, and all checks true:
+Expected JSON has `worker_version: "1.0.1"`, `ok: true`, and all checks true:
 `secrets`, `owner_lock`, `schema`, `cron`, `bot_token`, `webhook`, `bot_commands`.
 The response never contains secret values.
 
@@ -43,7 +43,7 @@ relay.py status
 
 Look for:
 
-- `worker_version: "1.0.0"`
+- `worker_version: "1.0.1"`
 - `cron.last_run_at` within the last ~3 minutes and `cron.stale: false`
 - `queue.pickup_latency_seconds`, `outbound.discarded`, `outbound.due_retries`
 - `actions` counts

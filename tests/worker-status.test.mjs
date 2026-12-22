@@ -24,7 +24,7 @@ test("status returns empty summaries and rejects missing auth", async (t) => {
   const res = await h.api("GET", "/status");
   assert.equal(res.status, 200);
   assert.equal(res.data.ok, true);
-  assert.equal(res.data.worker_version, "1.0.0");
+  assert.equal(res.data.worker_version, "1.0.1");
   assert.ok(res.data.now);
   assert.deepEqual(res.data.queue, {
     pending: 0, claimed: 0, dead: 0, done_retained: 0,
@@ -107,7 +107,7 @@ test("status computes retries, pause exemptions, expiry, wake metadata, and dead
   const res = await h.api("GET", "/status");
   assert.equal(res.status, 200);
   const { data } = res;
-  assert.equal(data.worker_version, "1.0.0");
+  assert.equal(data.worker_version, "1.0.1");
   assert.equal(data.queue.pending, 6);
   assert.equal(data.queue.claimed, 1);
   assert.equal(data.queue.dead, 12);

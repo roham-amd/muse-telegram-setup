@@ -64,7 +64,7 @@ var SCREEN_LABELS = /* @__PURE__ */ new Map([
   ["\u25CF status", "status"]
 ]);
 var API_SCHEMA_VERSION = 1;
-var WORKER_VERSION = "1.0.0";
+var WORKER_VERSION = "1.0.1";
 var CRON_STALE_AFTER_SECONDS = 180;
 var ACTION_STATUSES = /* @__PURE__ */ new Set(["started", "succeeded", "failed", "unknown"]);
 var DEFAULTS = {

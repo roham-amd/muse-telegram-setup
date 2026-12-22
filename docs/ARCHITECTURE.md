@@ -1,6 +1,6 @@
-# Architecture — Telegram relay and queue (v1.0.0)
+# Architecture — Telegram relay and queue (v1.0.1)
 
-This document describes how the `muse-telegram-setup` relay works in v1.0.0: the
+This document describes how the `muse-telegram-setup` relay works in v1.0.1: the
 Cloudflare Worker and D1 schema, queue and outbound lifecycles, pause behavior,
 cron maintenance, HTTP contracts, security model, and latency expectations. It
 includes lease claims, retries, durable outbound, pause, the optional wake hook,
@@ -843,7 +843,7 @@ No-go does not apply.
 
 ## 13. Operations, traceability, recovery, and scheduling
 
-The current Worker (`WORKER_VERSION = "1.0.0"`, API `schema_version` still `1`) runs
+The current Worker (`WORKER_VERSION = "1.0.1"`, API `schema_version` still `1`) runs
 on the same free Worker + D1 deployment. No R2 binding, new service, or
 dependency is required. Migration marker `relay_v12_ready` upgrades legacy
 databases in place.

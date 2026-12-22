@@ -136,6 +136,6 @@ python3 -c "import hashlib, os; p=os.path.expanduser('~/workspace/telegram-bot/d
 
 ## Related skills
 
-- [Telegram Bot Control](~/workspace/custom-skills/telegram_bot_control/SKILL.md)
+- `~/workspace/custom-skills/telegram_bot_control/SKILL.md`
 
 - Use `muse.skill_search` to find other skills and `muse.connector_search` to find other connectors.

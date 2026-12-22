@@ -4,7 +4,7 @@
 
 این مخزن یک بات تلگرام، یک اسکریپت واسط برای Muse و یک Cloudflare Worker (روی **پلن رایگان** Worker + D1) را کنار هم می‌گذارد تا پیام‌ها، دکمه‌ها و یادآوری‌های تلگرام سریع تأیید شوند، در صف مطمئن ذخیره شوند و بدون سرویس پولی پردازش شوند.
 
-> نسخه فعلی: **v1.0.0** — جزئیات تغییرات در [`CHANGELOG.md`](CHANGELOG.md).
+> نسخه فعلی: **v1.0.1** — جزئیات تغییرات در [`CHANGELOG.md`](CHANGELOG.md).
 
 ## چه چیزی فراهم می‌کند؟
 
@@ -80,7 +80,7 @@ Worker Cron (* * * * *) → retry، اعلان‌ها، بازیابی، پاک�
 - [`README.md`](README.md) — معرفی کامل انگلیسی
 - [`SETUP.md`](SETUP.md) — راه‌اندازی گام‌به‌گام، حالت hook اختیاری، عیب‌یابی
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — معماری، وضعیت‌ها، APIها و مدل داده
-- [`docs/DEMO.md`](docs/DEMO.md) — دموی رایگان 1.0.0
+- [`docs/DEMO.md`](docs/DEMO.md) — دموی رایگان 1.0.1
 - [`connectors/custom.telegram-relay/CONNECTOR.md`](connectors/custom.telegram-relay/CONNECTOR.md) — دستورهای کامل relay
 - [`CHANGELOG.md`](CHANGELOG.md) — تغییرات نسخه‌ها
 - [`LICENSE`](LICENSE) — مجوز MIT

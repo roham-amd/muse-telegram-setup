@@ -70,10 +70,10 @@ The result is a Telegram-first Muse workflow that feels fast, while keeping secu
 > **Never paste a bot token, webhook secret, or relay key into any chat.** Enter secrets only on secure pages or in Cloudflare.
 
 1. **Create a Telegram bot** with [@BotFather](https://t.me/BotFather) (`/newbot`) and keep the token private.
-2. **Hand the package to your Muse.** Attach or paste [`PROMPT_FOR_YOUR_MUSE.md`](PROMPT_FOR_YOUR_MUSE.md) together with this repository. It walks your Muse through installing the connectors and skill, registering credentials securely, and verifying the bot.
+2. **Hand the package to your Muse.** Either attach this repository as a zip, or send your Muse the repository link, and paste [`PROMPT_FOR_YOUR_MUSE.md`](PROMPT_FOR_YOUR_MUSE.md) naming the release tag or commit to install (pin a version such as `v1.0.1`). It walks your Muse through installing the connectors and skill, registering credentials securely, and verifying the bot. Your Muse needs custom connectors/skills, secure credential entry, scheduled jobs, and chat tools; keep the Muse app for secure approvals, payments, and credential entry. Already running an older setup? Follow the upgrade path in [`SETUP.md`](SETUP.md#upgrading-or-replacing-an-existing-setup) instead — it preserves credentials, owner lock, history, and pending choices.
 3. **Deploy the Cloudflare relay** following [`SETUP.md`](SETUP.md). CLI deploy requires Node.js 22.19+ and `OWNER_ID` in the environment; on the first CLI deploy run `npx cf deploy --secrets-file .dev.vars`, which creates Worker `roham-muse-relay`, D1 `roham-muse-queue`, binds `DB`, stores the secrets `BOT_TOKEN`, `WEBHOOK_SECRET`, `RELAY_API_KEY`, sets `OWNER_ID`, and adds the one-minute Cron Trigger `* * * * *`. Dashboard users paste `relay/worker.bundle.js` and create the D1 database, Worker, `DB` binding, secrets, `OWNER_ID` text variable, and Cron Trigger manually as listed in `SETUP.md`. The D1 schema migrates automatically on the first request.
 4. **Give your Muse only the Worker URL.** It updates `YOUR_WORKER_HOST`, registers the relay credential, runs `/setup`, switches the scheduled job to claim/ack queue pickup with outbound replies, and runs `relay.py doctor` after the first cron tick (schema migrates automatically on the first request; the cron heartbeat needs up to a minute).
-5. **Say `/menu` in Telegram** and tap a button to test the relay; confirm `relay.py doctor` is all green and `relay.py status` shows `worker_version: "1.0.0"` and a fresh `cron.last_run_at`.
+5. **Say `/menu` in Telegram** and tap a button to test the relay; confirm `relay.py doctor` is all green and `relay.py status` shows `worker_version: "1.0.1"` and a fresh `cron.last_run_at`.
 
 Detailed, step-by-step instructions live in [`SETUP.md`](SETUP.md).
 
@@ -134,7 +134,7 @@ By default Muse polls the relay on a one-minute scheduled job. Optionally, you c
 | Telegram bot connector | [`connectors/custom.telegram-bot/`](connectors/custom.telegram-bot/) | Descriptor, docs, and Python helper for the Bot API, including media upload/download. |
 | Relay connector | [`connectors/custom.telegram-relay/`](connectors/custom.telegram-relay/) | Descriptor, docs, and Python helpers (`relay.py` with `relay_state.py`, `relay_markdown.py`, `relay_client.py`) for `claim`/`ack`/`fail`, `status`, `cache`, outbound, diagnostics, `wake-key`/`wake-key-clear`, `sync-sessions`/`sessions`, `sync-pending`/`pending`, and setup/teardown. |
 | Muse skill | [`skill/telegram_bot_control/`](skill/telegram_bot_control/) | Operating rules: owner lock, UX, Telegram chat sessions, Muse app chats, confirmations, claims, outbound, pause mirroring, caching, safety. |
-| Cloudflare Worker | [`relay/src/`](relay/src/), [`relay/worker.js`](relay/worker.js), [`relay/worker.bundle.js`](relay/worker.bundle.js) | Webhook verification, instant ack/menu, D1 queue/outbound/cache/settings/actions, pause flag, cron maintenance, hash-only wake key, doctor/trace/recovery endpoints (worker version `1.0.0`). |
+| Cloudflare Worker | [`relay/src/`](relay/src/), [`relay/worker.js`](relay/worker.js), [`relay/worker.bundle.js`](relay/worker.bundle.js) | Webhook verification, instant ack/menu, D1 queue/outbound/cache/settings/actions, pause flag, cron maintenance, hash-only wake key, doctor/trace/recovery endpoints (worker version `1.0.1`). |
 | Templates | [`templates/`](templates/) | Bot commands, menu keyboards, state, pending actions, sessions helper (`sessions.py` + `sessions_store.py`), scheduled job, optional wake hook script. |
 | Docs | [`docs/`](docs/) | Architecture, ADR, alternatives, demo, design specs, and release notes/changelog. |
 | Tests | [`tests/`](tests/) | Offline Node Worker tests and Python connector/helper tests (including sessions helper). |
@@ -165,7 +165,7 @@ and `pending --write` mirror them atomically.
 .
 ├── PROMPT_FOR_YOUR_MUSE.md          # Paste this to your Muse to install everything
 ├── README.fa.md                     # Persian overview and quick start
-├── CHANGELOG.md                     # Release history (v1.0.0)
+├── CHANGELOG.md                     # Release history (v1.0.1)
 ├── SETUP.md                         # Complete setup, daily use, rollback, troubleshooting
 ├── SECURITY.md                      # Security policy, scope, and handling secrets
 ├── connectors/

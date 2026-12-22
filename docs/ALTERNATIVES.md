@@ -93,7 +93,7 @@ items.
 - **Assuming the wake hook works without a spike** — rejected; see the
   conditional wake-hook section above.
 
-## 5. Deferred beyond 1.0.0
+## 5. Deferred beyond 1.0.1
 
 The relay keeps the same free Worker + D1 plan and deliberately defers these items:
 

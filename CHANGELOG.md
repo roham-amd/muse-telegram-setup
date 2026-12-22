@@ -2,6 +2,17 @@
 
 All notable changes to Muse Telegram Setup are recorded here.
 
+## v1.0.1 - 2026-12-23
+
+### Added
+
+- **Any-Muse setup completeness** — requirements box (Muse capabilities, accounts, optional Node), repo-link-or-zip handoff with a pinned version, a complete placeholder substitution table, `templates/bot-profile.json` (description, short description, menu button), exact scheduled-job creation parameters with a full direct-polling job body, an upgrade/replace-existing-setup guide that preserves credentials, owner lock, history, and pending choices, secret-generation commands, and full-uninstall steps.
+
+### Fixed
+
+- **SETUP Step 4 order** — `relay.py doctor` now runs after relay `/setup` sets the webhook (doctor verifies the webhook URL, so it cannot pass before then on a fresh install).
+- **Doc links** — installed-path references in the skill and connector docs are code paths instead of links that were broken on GitHub.
+
 ## v1.0.0 - 2026-12-23
 
 Initial public release: a Telegram-first control panel for Muse with an instant Cloudflare Worker + D1 relay, no-AI fast path, switchable Telegram chat sessions, and offline-tested Python helpers and Muse skill.

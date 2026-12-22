@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-This project is a setup package maintained on the `main` branch. Security fixes are applied there; the current release is v1.0.0 (see `CHANGELOG.md`).
+This project is a setup package maintained on the `main` branch. Security fixes are applied there; the current release is v1.0.1 (see `CHANGELOG.md`).
 
 ## Reporting a vulnerability
 

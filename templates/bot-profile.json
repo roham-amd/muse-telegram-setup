@@ -1,0 +1,13 @@
+{
+  "description": "Your personal Muse control panel. Send a message or voice note, tap a button, manage chats, approvals, reminders, and tasks — Muse replies here and keeps secure approvals in the Muse app.",
+  "short_description": "Your Muse control panel: chats, approvals, reminders, and tasks.",
+  "menu_button": {
+    "type": "commands"
+  },
+  "api_calls": [
+    {"method": "setMyDescription", "params": {"description": "<description above, max 512 characters>"}},
+    {"method": "setMyShortDescription", "params": {"short_description": "<short_description above, max 120 characters>"}},
+    {"method": "setChatMenuButton", "params": {"menu_button": {"type": "commands"}}},
+    {"method": "setMyCommands", "params": {"commands": "<commands array from templates/bot-commands.json>"}}
+  ]
+}

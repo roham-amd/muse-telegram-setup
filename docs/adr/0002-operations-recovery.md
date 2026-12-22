@@ -21,7 +21,7 @@ invocation, no new paid services) remains a hard constraint.
    (never values), owner lock, schema/migration readiness, cron heartbeat
    freshness, Telegram bot identity, webhook URL, and registered commands, with
    manual steps for the live `/menu` tap test.
-2. **Extend `/status` and `/health`** with worker version `1.0.0`, a persisted
+2. **Extend `/status` and `/health`** with worker version `1.0.1`, a persisted
    cron heartbeat, pickup latency from `first_claimed_at`, outbound due/discard
    counts, and action-ledger counts. No message text in `/status`.
 3. **Add trace/correlation**: derive `correlation_id = u:<update_id>` from
