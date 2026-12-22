@@ -68,7 +68,7 @@ The result is a Telegram-first Muse workflow that feels fast, while keeping secu
 
 1. **Create a Telegram bot** with [@BotFather](https://t.me/BotFather) (`/newbot`) and keep the token private.
 2. **Hand the package to your Muse.** Attach or paste [`PROMPT_FOR_YOUR_MUSE.md`](PROMPT_FOR_YOUR_MUSE.md) together with this repository. It walks your Muse through installing the connectors and skill, registering credentials securely, and verifying the bot.
-3. **Deploy the Cloudflare relay** following [`SETUP.md`](SETUP.md). You will create a D1 database, a Worker, bind `DB`, set the secrets `BOT_TOKEN`, `WEBHOOK_SECRET`, `RELAY_API_KEY`, and `OWNER_ID`, and add the one-minute Cron Trigger `* * * * *`. The D1 schema migrates automatically on the first request.
+3. **Deploy the Cloudflare relay** following [`SETUP.md`](SETUP.md). CLI deploy requires Node.js 22.19+ and `OWNER_ID` in the environment; on the first CLI deploy run `npx cf deploy --secrets-file .dev.vars`, which creates Worker `roham-muse-relay`, D1 `roham-muse-queue`, binds `DB`, stores the secrets `BOT_TOKEN`, `WEBHOOK_SECRET`, `RELAY_API_KEY`, sets `OWNER_ID`, and adds the one-minute Cron Trigger `* * * * *`. Dashboard users paste `relay/worker.bundle.js` and create the D1 database, Worker, `DB` binding, secrets, `OWNER_ID` text variable, and Cron Trigger manually as listed in `SETUP.md`. The D1 schema migrates automatically on the first request.
 4. **Give your Muse only the Worker URL.** It updates `YOUR_WORKER_HOST`, registers the relay credential, runs `/setup`, switches the scheduled job to claim/ack queue pickup with outbound replies, and runs `relay.py doctor` after the first cron tick (schema migrates automatically on the first request; the cron heartbeat needs up to a minute).
 5. **Say `/menu` in Telegram** and tap a button to test the relay; confirm `relay.py doctor` is all green and `relay.py status` shows `worker_version: "1.2.0"` and a fresh `cron.last_run_at`.
 
@@ -129,10 +129,10 @@ By default Muse polls the relay on a one-minute scheduled job. Optionally, you c
 | Component | Path | Responsibility |
 | --- | --- | --- |
 | Telegram bot connector | [`connectors/custom.telegram-bot/`](connectors/custom.telegram-bot/) | Descriptor, docs, and Python helper for the Bot API, including media upload/download. |
-| Relay connector | [`connectors/custom.telegram-relay/`](connectors/custom.telegram-relay/) | Descriptor, docs, and Python helper for `claim`/`ack`/`fail`, `status`, `cache`, outbound, diagnostics, `wake-key`/`wake-key-clear`, `sync-sessions`/`sessions`, `sync-pending`/`pending`, and setup/teardown. |
+| Relay connector | [`connectors/custom.telegram-relay/`](connectors/custom.telegram-relay/) | Descriptor, docs, and Python helpers (`relay.py` with `relay_state.py`, `relay_markdown.py`, `relay_client.py`) for `claim`/`ack`/`fail`, `status`, `cache`, outbound, diagnostics, `wake-key`/`wake-key-clear`, `sync-sessions`/`sessions`, `sync-pending`/`pending`, and setup/teardown. |
 | Muse skill | [`skill/telegram_bot_control/`](skill/telegram_bot_control/) | Operating rules: owner lock, UX, Telegram chat sessions, Muse app chats, confirmations, claims, outbound, pause mirroring, caching, safety. |
-| Cloudflare Worker | [`relay/worker.js`](relay/worker.js) | Webhook verification, instant ack/menu, D1 queue/outbound/cache/settings/actions, pause flag, cron maintenance, hash-only wake key, doctor/trace/recovery endpoints (worker version `1.2.0`). |
-| Templates | [`templates/`](templates/) | Bot commands, menu keyboards, state, pending actions, sessions helper (`sessions.py`), scheduled job, optional wake hook script. |
+| Cloudflare Worker | [`relay/src/`](relay/src/), [`relay/worker.js`](relay/worker.js), [`relay/worker.bundle.js`](relay/worker.bundle.js) | Webhook verification, instant ack/menu, D1 queue/outbound/cache/settings/actions, pause flag, cron maintenance, hash-only wake key, doctor/trace/recovery endpoints (worker version `1.2.0`). |
+| Templates | [`templates/`](templates/) | Bot commands, menu keyboards, state, pending actions, sessions helper (`sessions.py` + `sessions_store.py`), scheduled job, optional wake hook script. |
 | Docs | [`docs/`](docs/) | Architecture, ADR, alternatives, demo, v1.2 design spec, and release notes/changelog. |
 | Tests | [`tests/`](tests/) | Offline Node Worker tests and Python connector/helper tests (including sessions helper). |
 
@@ -144,7 +144,8 @@ contracts are documented in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 The owner's private Telegram chat holds switchable chats stored in
 `~/workspace/telegram-bot/sessions.json`, with one JSONL history file per chat
 under `~/workspace/telegram-bot/sessions/<id>.jsonl`. `templates/sessions.py`
-(installed as `~/workspace/telegram-bot/sessions.py`) manages the registry,
+with `templates/sessions_store.py` (installed alongside it in
+`~/workspace/telegram-bot/`) manages the registry,
 history paths, atomic writes, invariant checks, and migration of a legacy
 `history.jsonl` into session 1 "Main". Each queued private message carries
 `fastpath_session_id` captured at enqueue time; history rotation stays
@@ -172,11 +173,15 @@ and `pending --write` mirror them atomically.
 │   ├── ALTERNATIVES.md              # Deferred file-queue transport and R2 triggers
 │   ├── DEMO.md                      # Free-plan v1.2 walkthrough
 │   └── adr/                         # Architecture decision records (0001, 0002)
+├── cloudflare.config.ts             # cf Worker config (bindings, secrets, cron)
+├── wrangler.config.ts               # Wrangler bundler settings for cf build/deploy
 ├── relay/
-│   └── worker.js                    # Cloudflare Worker source (single ES module)
+│   ├── worker.js                    # Modular Worker entry (tests and cf deploy)
+│   ├── worker.bundle.js             # Generated single-file dashboard paste bundle
+│   └── src/                         # Worker modules (router, queue, outbound, fast path, ...)
 ├── skill/
 │   └── telegram_bot_control/        # Muse skill definition and instructions
-├── templates/                       # Bot commands, menus, state, sessions.py, scheduled job, wake hook script
+├── templates/                       # Bot commands, menus, state, sessions.py + sessions_store.py, scheduled job, wake hook script
 ├── tests/
 │   ├── worker-*.test.mjs            # Offline Worker/D1/Cron behavioral tests
 │   ├── helpers/                     # D1 shim and test harness

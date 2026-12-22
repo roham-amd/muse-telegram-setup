@@ -19,7 +19,7 @@ Cloudflare.
 
 **Why it is not v1.1.** The repo's v1.1 backbone stays Cloudflare Worker + D1,
 which survives Muse VM replacement, works from anywhere without a second
-long-running service, and keeps the single paste-deployable Worker with no
+long-running service, and keeps a paste-deployable Worker bundle with no
 runtime dependencies. Implementing the file queue now would duplicate queue
 logic across two runtimes and split the supported setup path.
 

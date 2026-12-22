@@ -12,7 +12,7 @@ Use GitHub's private vulnerability reporting: go to the repository's **Security 
 
 - A description of the issue and its impact.
 - Steps to reproduce or a minimal proof of concept.
-- Affected files or endpoints (for example `relay/worker.js` or a connector helper).
+- Affected files or endpoints (for example `relay/src/`, `relay/worker.js`, the generated `relay/worker.bundle.js`, or a connector helper).
 - Any suggested mitigation.
 
 You can expect an acknowledgement within a few days. Please give the maintainer a reasonable window to fix the issue before public disclosure.
@@ -21,7 +21,7 @@ You can expect an acknowledgement within a few days. Please give the maintainer 
 
 In scope:
 
-- Authentication or authorization bypasses in `relay/worker.js`, including missing or bypassable bearer auth on `/claim`, `/renew`, `/ack`, `/fail`, `/outbound`, `/status`, `/doctor`, `/trace`, `/action`, `/actions`, `/cache`, `/queue`, `/sync/sessions`, `/sync/pending`, `/setup`, `/teardown`, `/wake-key` (POST/DELETE), or bypassing the `X-Muse-Wake-Key` check on `/wake-check`.
+- Authentication or authorization bypasses in the Cloudflare Worker (`relay/src/`, `relay/worker.js`, generated `relay/worker.bundle.js`), including missing or bypassable bearer auth on `/claim`, `/renew`, `/ack`, `/fail`, `/outbound`, `/status`, `/doctor`, `/trace`, `/action`, `/actions`, `/cache`, `/queue`, `/sync/sessions`, `/sync/pending`, `/setup`, `/teardown`, `/wake-key` (POST/DELETE), or bypassing the `X-Muse-Wake-Key` check on `/wake-check`.
 - Recovery callback bypasses: a non-owner or non-private callback triggering `rq:*`/`ro:*` actions, recovery callbacks being queued, automatic retry of a queue item whose action ledger has `started`/`unknown`/`succeeded`, or recovery notices looping.
 - Secret exposure from `/doctor` (values instead of presence booleans), `/status`, helper output, action `detail`, or trace/recovery details.
 - Wake key bypass or exposure: `/wake-check` accepting a relay bearer token or any key other than the registered wake key, returning message content, counts, or queue details, or permitting claim/ack/read; or leaking the raw wake key from the hook script, helper, logs, or repository.

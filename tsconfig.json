@@ -1,0 +1,13 @@
+{
+  "compilerOptions": {
+    "allowJs": true,
+    "checkJs": false,
+    "noEmit": true,
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+    "target": "es2024",
+    "strict": true,
+    "skipLibCheck": true
+  },
+  "include": ["relay", "cloudflare.config.ts", "wrangler.config.ts", ".cloudflare/types"]
+}

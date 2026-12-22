@@ -25,7 +25,7 @@
 
 1. یک بات تلگرام از [@BotFather](https://t.me/BotFather) بسازید و توکن را فقط در جای امن نگه دارید (هرگز در چت یا لاگ نگذارید).
 2. فایل [`PROMPT_FOR_YOUR_MUSE.md`](PROMPT_FOR_YOUR_MUSE.md) را همراه این مخزن به Muse بدهید تا کانکتورها، skill و job زمان‌بندی‌شده را نصب و راه‌اندازی کند.
-3. Worker و D1 را طبق [`SETUP.md`](SETUP.md) روی پلن رایگان Cloudflare بسازید؛ متغیرها/secrets: `BOT_TOKEN`، `WEBHOOK_SECRET`، `RELAY_API_KEY`، `OWNER_ID` و Cron Trigger با `* * * * *`.
+3. Worker و D1 را طبق [`SETUP.md`](SETUP.md) روی پلن رایگان Cloudflare بسازید. در صورت امکان اولین deploy را با `npx cf deploy --secrets-file .dev.vars` انجام دهید؛ برای داشبورد فایل `relay/worker.bundle.js` را paste کنید. متغیرها/secrets: `BOT_TOKEN`، `WEBHOOK_SECRET`، `RELAY_API_KEY`، `OWNER_ID` و Cron Trigger با `* * * * *`.
 4. فقط آدرس Worker را به Muse بدهید تا `/setup` را اجرا کند، credential را ثبت کند و job را روی حالت `claim`/`ack` ببرد.
 5. بعد از اولین اجرای cron (حداکثر حدود یک دقیقه) دستور زیر را اجرا کنید:
 

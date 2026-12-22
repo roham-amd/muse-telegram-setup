@@ -18,15 +18,15 @@ buttons, lease renewal, scheduled outbound, Markdown rendering, and richer
 
 | Component | Path | Responsibility |
 | --- | --- | --- |
-| Cloudflare Worker | [`relay/worker.js`](../relay/worker.js) | Single paste-deployable ES module with no imports. Verifies the Telegram webhook, enforces the owner lock, performs instant acknowledgements and cached-screen responses, owns the pause flag, serves queue/outbound/status/doctor/trace/actions/recovery/setup APIs and Telegram recovery callbacks, delivers outbound text/edit messages and Worker-cron scheduled text, and runs cron maintenance. |
-| D1 database (`DB`) | Created in the Cloudflare dashboard | Stores `settings`, `queue`, `outbound`, `actions`, `cache`, and the fast-path tables `tg_sessions`, `tg_pending`, `tg_seen`, and `tg_session_tombstones`. |
+| Cloudflare Worker | [`relay/worker.js`](../relay/worker.js), [`relay/src/`](../relay/src/), [`relay/worker.bundle.js`](../relay/worker.bundle.js) | Modular Worker source with a generated single-file paste bundle. Verifies the Telegram webhook, enforces the owner lock, performs instant acknowledgements and cached-screen responses, owns the pause flag, serves queue/outbound/status/doctor/trace/actions/recovery/setup APIs and Telegram recovery callbacks, delivers outbound text/edit messages and Worker-cron scheduled text, and runs cron maintenance. |
+| D1 database (`DB`) | Created by `cf deploy` or in the Cloudflare dashboard | Stores `settings`, `queue`, `outbound`, `actions`, `cache`, and the fast-path tables `tg_sessions`, `tg_pending`, `tg_seen`, and `tg_session_tombstones`. |
 | Telegram Bot API | `api.telegram.org` | Delivers webhook updates to the Worker and receives messages/edits, recovery callback answers/details, and `setWebhook`/`deleteWebhook` calls from the Worker. |
 | Relay connector helper | [`connectors/custom.telegram-relay/bin/relay.py`](../connectors/custom.telegram-relay/bin/relay.py) | Calls the Worker with the stored relay credential (`Authorization: Bearer`). Subcommands: `doctor`, `claim`, `renew`, `ack`, `fail`, `status`, `trace`, `action-set`, `actions`, `cache`, `outbound text`, `outbound edit`, `outbound-status`, `markdown`, `wake-key`, `wake-key-clear`, `sync-sessions`, `sessions`, `sync-pending`, `pending`, `queue`, `setup`, `teardown`. |
 | Telegram bot connector helper | [`connectors/custom.telegram-bot/bin/telegram_bot.py`](../connectors/custom.telegram-bot/bin/telegram_bot.py) | Calls arbitrary Bot API methods, uploads files, and downloads files. Media (photos, documents, voice, audio, video) stays on this connector in v1.2. |
 | Muse skill | [`skill/telegram_bot_control/SKILL.md`](../skill/telegram_bot_control/SKILL.md) | Operating rules: owner lock, claim/ack/fail, outbound usage, pause mirroring, confirmations, cache, chat and group management. |
 | Scheduled job | [`templates/scheduled-job.md`](../templates/scheduled-job.md) | Muse's relay-mode job body that calls `claim`, renews long leases, uses the action ledger, handles updates, edits cards / sends scheduled text through outbound, and acks with the claim token. Runs every minute by default, or every 15 minutes as an opt-in hook-mode backstop. |
 | Wake hook template (opt-in) | [`templates/muse-queue-wake.sh`](../templates/muse-queue-wake.sh) | Optional Phase 2 Muse hook script: polls `POST /wake-check` every 5 seconds, applies local burst damping, and emits the runtime `wake` or `silent` signal. Off by default. |
-| Tests | [`tests/`](../tests/) | Offline Node (`node:test` with an in-memory SQLite D1 shim) and Python (`unittest`) behavioral tests. No npm dependencies. |
+| Tests | [`tests/`](../tests/) | Offline Node (`node:test` with an in-memory SQLite D1 shim) and Python (`unittest`) behavioral tests. The test suites themselves need no npm packages; `cf`/`wrangler`/`esbuild` are deploy and bundle tools. |
 
 The Worker cannot call into Muse. By default Muse pulls work by running its
 one-minute scheduled job and calling `POST /claim`. In the optional opt-in
@@ -627,7 +627,7 @@ Worker variables are optional; invalid or missing values fall back to defaults.
 | `OUTBOUND_MAX_ATTEMPTS` | `5` | Outbound delivery attempts before dead-lettering. |
 | `WAKE_RETRY_SECONDS` | `600` | `/wake-check` re-wake window: a pending row woken within this many seconds is not marked `wake_at` again, so one message wakes once (plus retries after ~10 minutes). Unused until a wake key is registered. |
 
-Fixed constants in `relay/worker.js`: outbound delivery lease `300` seconds;
+Fixed constants in the Worker modules: outbound delivery lease `300` seconds;
 maintenance delivery cap `MAINTENANCE_DELIVERY_LIMIT = 4`; stale candidate cap
 `MAINTENANCE_CANDIDATE_LIMIT = 4`; dead candidate cap
 `MAINTENANCE_CANDIDATE_LIMIT = 4`; outbound lease reap limit `50`. Cache TTL
@@ -951,8 +951,9 @@ deterministic actions run without waking Muse.
   and the default title is `Chat <number>`.
 - `~/workspace/telegram-bot/sessions/<id>.jsonl`: one JSONL history per chat
   (read last 50 entries; rotate above 1,000 lines to the latest 200).
-- `templates/sessions.py` -> installed as `~/workspace/telegram-bot/sessions.py`
-  (stdlib only; `TELEGRAM_BOT_DIR` env override). Subcommands: `show`,
+- `templates/sessions.py` + `templates/sessions_store.py` -> installed as
+  `~/workspace/telegram-bot/sessions.py` and `sessions_store.py` (stdlib only;
+  `TELEGRAM_BOT_DIR` env override). Subcommands: `show`,
   `create [--title T]`, `use <target>`, `rename <target> --title T`,
   `archive <target>`, `restore <target>`, `delete <target> --confirm`,
   `history-path [--session <target>]`, `touch [--session <target>]`. Each

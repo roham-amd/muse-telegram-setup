@@ -6,10 +6,10 @@ End state: Telegram is your main Muse controller. A Cloudflare relay receives th
 
 - `PROMPT_FOR_YOUR_MUSE.md` — paste this to your Muse with this zip attached. It tells your Muse exactly how to install and verify everything.
 - `connectors/custom.telegram-bot/` — Telegram Bot API connector doc, descriptor, and Python helper (media upload/download).
-- `connectors/custom.telegram-relay/` — relay queue connector doc, descriptor, and Python helper. Replace `YOUR_WORKER_HOST` in `bin/relay.py` and `CONNECTOR.md` with your Worker host after deploying.
+- `connectors/custom.telegram-relay/` - relay queue connector doc, descriptor, and Python helpers (`bin/relay.py` entry plus `relay_state.py`, `relay_markdown.py`, `relay_client.py`). Replace `YOUR_WORKER_HOST` in `bin/relay.py` and `CONNECTOR.md` with your Worker host after deploying.
 - `skill/telegram_bot_control/` — the Muse skill with owner-lock, UX, Telegram chat sessions (history routing, Chats screen, commands, callbacks, awaiting input), Muse app chats, confirmations, claims, outbound, pause mirroring, cache, and safety rules.
-- `relay/worker.js` — Cloudflare Worker source: webhook verification, owner lock, instant ack/menu, D1 queue/outbound/cache/settings, pause flag, cron maintenance, setup/teardown.
-- `templates/` — state, pending actions, `sessions.py` (Telegram chat session helper), bot commands, menu keyboards, the scheduled job body (one-minute default, 15-minute hook-mode backstop), and the optional wake hook script template `templates/muse-queue-wake.sh`.
+- `relay/src/` — Cloudflare Worker modules. `relay/worker.js` is the source entry. Dashboard paste uses the generated single file `relay/worker.bundle.js`.
+- `templates/` - state, pending actions, `sessions.py` (Telegram chat session helper) with `sessions_store.py`, bot commands, menu keyboards, the scheduled job body (one-minute default, 15-minute hook-mode backstop), and the optional wake hook script template `templates/muse-queue-wake.sh`.
 - `docs/` — architecture, decision records (0001, 0002), alternatives, demo, and the v1.1/v1.2 design specs.
 - `tests/` — offline Worker and Python tests.
 
@@ -26,7 +26,7 @@ No secrets, tokens, chat history, or personal IDs are included. Never paste a bo
 
 Give this zip to your Muse with `PROMPT_FOR_YOUR_MUSE.md`. Your Muse will:
 
-1. Install the connector and skill files into `~/workspace/custom-connectors/` and `~/workspace/custom-skills/`. Create `~/workspace/telegram-bot/` from `templates/state.json` and `templates/pending_actions.json`, copy `templates/sessions.py` to `~/workspace/telegram-bot/sessions.py`, and run `python3 ~/workspace/telegram-bot/sessions.py show` once to create Telegram session 1 "Main" (a legacy `history.jsonl` is moved into `sessions/s1.jsonl`).
+1. Install the connector and skill files into `~/workspace/custom-connectors/` and `~/workspace/custom-skills/`. Create `~/workspace/telegram-bot/` from `templates/state.json` and `templates/pending_actions.json`, copy `templates/sessions.py` and `templates/sessions_store.py` to `~/workspace/telegram-bot/`, and run `python3 ~/workspace/telegram-bot/sessions.py show` once to create Telegram session 1 "Main" (a legacy `history.jsonl` is moved into `sessions/s1.jsonl`).
 2. Register the Telegram credential through Muse's secure connection flow:
    - provider: `telegram-bot`
    - auth scheme: `api_key`
@@ -42,22 +42,36 @@ At this point Telegram already works, with up to about a minute of delay before 
 
 ## Step 3 — Deploy the Cloudflare instant relay
 
-Free Cloudflare plan is enough.
+Free Cloudflare plan is enough. Prefer the Cloudflare CLI (`cf`) when Node.js 22.19 or newer is available. Dashboard paste remains supported with the generated bundle.
+
+### CLI deploy (recommended)
+
+1. Install Node.js 22.19 or newer, then from the repository root run `npm install`. The project is configured with `cloudflare.config.ts` and the Wrangler bundler in `wrangler.config.ts`. Worker and D1 names default to `roham-muse-relay` and `roham-muse-queue`; override with `RELAY_WORKER_NAME` and `RELAY_D1_NAME` if needed.
+2. Sign in: `npx cf auth login`.
+3. Set the owner id in the environment only, never in git or chat. It is required for every `cf build` / `cf deploy` (the config fails fast if it is missing). Example for PowerShell: `$env:OWNER_ID = "<your numeric Telegram user ID>"`.
+4. Copy `.dev.vars.example` to gitignored `.dev.vars`. Fill `BOT_TOKEN`, `WEBHOOK_SECRET`, and `RELAY_API_KEY` locally. Never commit `.dev.vars` and never paste those values into chat.
+5. First deploy of a new Worker: `npx cf deploy --secrets-file .dev.vars`. Cloudflare cannot attach secrets to a Worker that does not exist yet, so the first upload must include the secrets file. This creates Worker `roham-muse-relay`, binds D1 `DB` to database `roham-muse-queue` (creating the database if needed), stores the three secrets, sets `OWNER_ID`, and sets the Cron Trigger `* * * * *`.
+6. Later deploys: `npx cf deploy` with `OWNER_ID` still set in the environment. Secrets already stored in Cloudflare are preserved and `OWNER_ID` stays declared. Rotate a secret on an existing Worker with `npx cf workers secrets update BOT_TOKEN --worker roham-muse-relay --type secret_text` (repeat for `WEBHOOK_SECRET` and `RELAY_API_KEY`).
+7. Copy the Worker URL, like `https://roham-muse-relay.<your-subdomain>.workers.dev`, and send only that URL to your Muse.
+
+### Dashboard paste deploy
+
+The dashboard path uses the same default resource names as the CLI config (`roham-muse-relay` and `roham-muse-queue`); if you choose other names, set `RELAY_WORKER_NAME` and `RELAY_D1_NAME` for later CLI deploys.
 
 1. Log in at dash.cloudflare.com.
-2. Storage & Databases -> D1 SQL Database -> Create Database. Name: `muse-telegram-queue`.
-3. Compute (Workers) -> Workers & Pages -> Create -> Start with Hello World. Name: `muse-telegram-relay`. Deploy.
-4. Worker -> Settings -> Bindings -> Add -> D1 database. Variable name: `DB`. Database: `muse-telegram-queue`. Deploy the binding.
+2. Storage & Databases -> D1 SQL Database -> Create Database. Name: `roham-muse-queue`.
+3. Compute (Workers) -> Workers & Pages -> Create -> Start with Hello World. Name: `roham-muse-relay`. Deploy.
+4. Worker -> Settings -> Bindings -> Add -> D1 database. Variable name: `DB`. Database: `roham-muse-queue`. Deploy the binding.
 5. Worker -> Settings -> Variables and Secrets. Add:
    - Secret `BOT_TOKEN`: your BotFather token. Enter it only in Cloudflare.
    - Secret `WEBHOOK_SECRET`: generate a random 32+ character value using only A-Z a-z 0-9 _ -
    - Secret `RELAY_API_KEY`: generate a different random 32+ character value. Save it in your password manager.
    - Text variable `OWNER_ID`: your numeric Telegram user ID, which your Muse found from your `/start` message.
-6. Worker -> Edit code. Delete the starter code, paste all of `relay/worker.js`, and Deploy.
+6. Worker -> Edit code. Delete the starter code, paste all of `relay/worker.bundle.js`, and Deploy. Do not paste the modular `relay/worker.js` or files under `relay/src/`; the dashboard cannot resolve those imports.
 7. Worker -> Settings -> Triggers -> Cron Triggers -> Add Cron Trigger. Enter `* * * * *` (every minute). This runs the maintenance handler: records the `cron_last_run_at` heartbeat, reaps expired leases, delivers due scheduled/retry outbound items, sends stale/dead card notices and outbound failure notices through the outbound queue, and purges retained rows/actions. Without it, failed or stale work is not retried/noticed, scheduled outbound items do not fire, and old rows are not purged automatically.
-8. Copy the Worker URL, like `https://muse-telegram-relay.<your-subdomain>.workers.dev`, and send only that URL to your Muse.
+8. Copy the Worker URL, like `https://roham-muse-relay.<your-subdomain>.workers.dev`, and send only that URL to your Muse.
 
-The D1 schema migrates automatically on the first request to the Worker (a fresh database or an already-deployed v1 database alike). There is no manual SQL step; redeploying `relay/worker.js` and sending any request is enough.
+The D1 schema migrates automatically on the first request to the Worker (a fresh database or an already-deployed v1 database alike). There is no manual SQL step; redeploying the Worker and sending any request is enough. After editing `relay/src/`, run `npm run bundle` before a dashboard paste.
 
 ## Step 4 — Connect Muse to the relay and switch on the webhook
 
@@ -147,7 +161,7 @@ Setup steps:
 
    Expect `{"schema_version": 1, "ok": true}`; `relay.py status` should show `wake.key_registered: true`. The raw key is never sent to the Worker.
 
-3. **Install and configure the hook script.** Copy `templates/muse-queue-wake.sh` to `~/workspace/telegram-bot/muse-queue-wake.sh`, make it executable (for example `chmod 700`), and replace `YOUR_WORKER_HOST` with your Worker host only, with no `https://` (for example `muse-telegram-relay.your-subdomain.workers.dev`). Check syntax with `bash -n ~/workspace/telegram-bot/muse-queue-wake.sh`. Do not put the wake key in the script.
+3. **Install and configure the hook script.** Copy `templates/muse-queue-wake.sh` to `~/workspace/telegram-bot/muse-queue-wake.sh`, make it executable (for example `chmod 700`), and replace `YOUR_WORKER_HOST` with your Worker host only, with no `https://` (for example `roham-muse-relay.your-subdomain.workers.dev`). Check syntax with `bash -n ~/workspace/telegram-bot/muse-queue-wake.sh`. Do not put the wake key in the script.
 
 4. **Verify HTTPS reachability and the `/wake-check` response without printing the key.**
    - Unauthenticated reachability probe (no key; should return `403` and marks nothing):

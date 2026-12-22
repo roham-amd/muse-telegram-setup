@@ -34,7 +34,10 @@ logs/
 *.db-wal
 *.db-shm
 .wrangler/
+.cloudflare/
 .dev.vars
+.dev.vars*
+!.dev.vars.example
 .superpowers/
 
 # --- Python ---
