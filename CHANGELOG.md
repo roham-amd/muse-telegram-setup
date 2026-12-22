@@ -1,0 +1,72 @@
+# Changelog
+
+All notable changes to Muse Telegram Setup are recorded here.
+
+## v1.2.0 — 2026-12-22
+
+Operations, traceability, and recovery on the same free Cloudflare Worker + D1 plan.
+
+### Added
+
+- **Doctor and live smoke checklist** — authenticated `GET /doctor` and
+  `relay.py doctor` check secret presence (never values), owner lock, schema and
+  v1.2 migration readiness, cron heartbeat freshness (180 s), bot identity,
+  webhook URL, and registered bot commands, plus manual `/menu` steps.
+- **Metrics and heartbeat** — `/health` includes `worker_version: "1.2.0"`;
+  `/status` adds `worker_version`, `cron {last_run_at, age_seconds, stale}`,
+  `queue.pickup_latency_seconds {avg, max, samples}` (from new
+  `first_claimed_at`), `outbound.discarded`, `outbound.due_retries`, and
+  `actions {started, succeeded, failed, unknown}`.
+- **Trace and correlation** — `GET /trace?key=u:<update_id>` and
+  `relay.py trace u:<id>` return queue/outbound/action rows and an ordered
+  timeline. Outbound keys shaped `u:<update_id>:...` automatically derive
+  `correlation_id = u:<update_id>`.
+- **Action ledger** — `actions` table, `POST /action`, `GET /actions`,
+  `relay.py action-set`/`actions`, status counts, retention, and recovery retry
+  blocking for `started`/`unknown`/`succeeded` entries.
+- **Recovery buttons** — dead queue cards and new outbound failure notices
+  include Retry, Details, and Discard inline buttons. Owner-private `rq:*`/`ro:*`
+  callbacks are handled by the Worker (even while paused) and are never queued.
+  Outbound items gain terminal status `discarded`; queue retry is refused when
+  the action ledger has unresolved/succeeded entries.
+- **Lease renewal** — `POST /renew` and `relay.py renew --token` with claim-token
+  fencing and per-key results; skill/job guidance for long-running work.
+- **Scheduled outbound** — optional `send_at` on text `POST /outbound` and
+  `--send-at` on `relay.py outbound text`; stored in `scheduled_for` and
+  delivered by the existing Worker cron even while Muse is down.
+- **Markdown rendering** — `--markdown` on outbound text/edit plus
+  `relay.py markdown --text/--file [--chunk-size N]` render headings, lists,
+  blockquotes, fenced/inline code, links, emphasis, strikethrough, and simple
+  tables to escaped Telegram HTML with chunk preview.
+- **Docs** — `README.fa.md` (Persian overview), `docs/DEMO.md`, ADR 0002,
+  updated README/SETUP/SECURITY/ARCHITECTURE/ALTERNATIVES/connectors/skill/
+  scheduled-job/PROMPT.
+
+### Changed
+
+- Relay helper User-Agent is `Muse-Telegram-Relay/1.2`; new CLI commands
+  `doctor`, `trace`, `renew`, `action-set`, `actions`, `markdown`.
+- Outbound item JSON adds `scheduled_for`, `next_attempt_at`, and `discarded_at`.
+- Automatic, idempotent D1 migration runs once via `relay_v12_ready`; schema
+  `schema_version` remains `1`.
+- Cron maintenance records a heartbeat, delivers due scheduled outbound, sends
+  at most 4 outbound recovery notices, and purges aged actions; the capped
+  subrequest test remains under 50.
+- Tests now cover migration, doctor, status metrics, trace/correlation, action
+  ledger, scheduled outbound, Markdown rendering/chunking, renewal, recovery
+  notices/callbacks, and Python CLI shapes (63+ Node tests, 40 Python tests).
+
+### Deferred
+
+- R2 media bucket / Worker media uploads, local file-queue transport,
+  multi-user support, priority lanes/cancel, and live verification of the
+  optional wake hook and media connector (requires real credentials). See
+  `docs/ALTERNATIVES.md`.
+
+## v1.1.0 — 2026-12-22
+
+Reliable queue foundation: D1 lease claims with claim-token fencing,
+retry/backoff and dead-lettering, durable text/edit outbound with idempotency
+and supersede keys, Worker-owned pause/resume, one-minute cron sweeper for
+stale/dead card notices and retention, hash-only optional wake hook, and offline
+Node/Python test suites.

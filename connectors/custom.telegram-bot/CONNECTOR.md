@@ -110,7 +110,7 @@ python3 -c "import hashlib, os; p=os.path.expanduser('~/workspace/telegram-bot/d
 
 4. Record the date, file sizes, hashes, download result, and any observed limits in this section. Never record tokens.
 
-- Offline verification on 2026-12-22: `python -m unittest discover -s tests/python -v` passed 23 Python tests total, including 4 bot connector tests (a 49 MiB multipart upload check, download byte writing, file URL quoting, and safe filename handling) and 19 relay helper tests.
+- Offline verification on 2026-12-22: `python -m unittest discover -s tests/python -v` passed 40 Python tests total, including 4 bot connector tests (a 49 MiB multipart upload check, download byte writing, file URL quoting, and safe filename handling) and 36 relay helper tests (including Markdown rendering/chunking and the v1.2 CLI commands).
 
 - Live verification: pending user/Muse verification. Date: pending. Result: pending.
 

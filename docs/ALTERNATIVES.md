@@ -88,6 +88,23 @@ items.
   retention purge bounding D1 growth.
 - **Claim/release churn for pause** — rejected; `/resume` could be buried behind
   a backlog larger than the claim limit. The Worker-owned pause flag with a
-  paused claim filter keeps control commands claimable.
+  paused-claim filter keeps control commands claimable.
 - **Assuming the wake hook works without a spike** — rejected; see the
   conditional wake-hook section above.
+
+## 5. Deferred beyond v1.2
+
+v1.2 keeps the same free Worker + D1 plan and deliberately defers these items:
+
+- **Priority lanes and cancel** — jumping button taps/commands ahead of long
+  jobs and cooperative cancellation need Muse-side checkpoints; not a safe
+  Worker-only change. Revisit with the skill/scheduler contract.
+- **R2 media outbound** — remains behind the revisit triggers in section 2.
+- **File-queue transport** — remains the no-cloud alternative in section 1.
+- **Multi-user support** — the owner lock and single-owner state model remain.
+- **Live wake-hook and live media verification** — require real Muse/Telegram
+  credentials; v1.2 adds `doctor` visibility and keeps offline coverage, but
+  does not claim live verification.
+- **Notification/telemetry services** — `/status`, `/doctor`, `trace`, and
+  recovery buttons use only the existing Worker, D1, and Telegram; no paid
+  monitoring or queue service is added.
