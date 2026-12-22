@@ -4,5 +4,6 @@
   "authorized_username": "YOUR_TELEGRAM_USERNAME",
   "authorized_chat_id": 0,
   "next_update_offset": 0,
-  "last_handled_update_id": 0
+  "last_handled_update_id": 0,
+  "handled_update_ids": []
 }
