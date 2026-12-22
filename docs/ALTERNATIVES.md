@@ -19,7 +19,7 @@ Cloudflare.
 
 **Why it is not v1.1.** The repo's v1.1 backbone stays Cloudflare Worker + D1,
 which survives Muse VM replacement, works from anywhere without a second
-long-running service, and keeps the single paste-deployable Worker with no
+long-running service, and keeps a paste-deployable Worker bundle with no
 runtime dependencies. Implementing the file queue now would duplicate queue
 logic across two runtimes and split the supported setup path.
 
@@ -87,8 +87,9 @@ items.
   briefly enables idempotent ack retries, status counts, and latency data, with
   retention purge bounding D1 growth.
 - **Claim/release churn for pause** — rejected; `/resume` could be buried behind
-  a backlog larger than the claim limit. The Worker-owned pause flag with a
-  paused-claim filter keeps control commands claimable.
+  a backlog larger than the claim limit. The Worker-owned pause flag with the
+  fast path for `/status`, `/pause`, and `/resume` plus the paused-claim filter
+  for legacy control rows keeps pause responsive.
 - **Assuming the wake hook works without a spike** — rejected; see the
   conditional wake-hook section above.
 

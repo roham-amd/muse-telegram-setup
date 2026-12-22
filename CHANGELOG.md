@@ -4,7 +4,30 @@ All notable changes to Muse Telegram Setup are recorded here.
 
 ## Unreleased
 
+### Changed
+
+- Split the Cloudflare Worker into `relay/src/` modules with `relay/worker.js` as the source entry. Dashboard paste now uses the generated `relay/worker.bundle.js`. Maintainers can deploy with `npx cf deploy` using `cloudflare.config.ts`. A first CLI deploy of a new Worker uses `--secrets-file .dev.vars` because Cloudflare cannot attach secrets before the Worker exists.
+- Switched `cloudflare.config.ts` to the current `cf` style: `cf-worker` entrypoint import, conditional `OWNER_ID` binding, Wrangler-bundler `wrangler.config.ts`, generated Worker types, and `cf dev` / `cf build` scripts.
+- Split `relay/src/router.js` into `webhook.js`, `queue-routes.js`, `outbound-routes.js`, and `ops-routes.js`, and `relay/src/fastpath.js` into `fastpath-store.js`, `fastpath-cards.js`, `fastpath-actions.js`, and `fastpath-sync.js` so every module stays small and focused.
+- Split the Muse-side helpers: `relay.py` now uses `relay_state.py`, `relay_markdown.py`, and `relay_client.py`; `sessions.py` now uses `sessions_store.py` (install both template files into `~/workspace/telegram-bot/`).
+- `cloudflare.config.ts` now defaults to the live resource names `roham-muse-relay` / `roham-muse-queue` (override with `RELAY_WORKER_NAME` / `RELAY_D1_NAME`) and requires `OWNER_ID` for build/deploy so a deploy cannot silently drop the owner-lock binding. CI passes a dummy `OWNER_ID` for build checks.
+- Added explicit `esbuild` devDependency and Node.js `>=22.19.0` engine; added CI smoke import of the generated paste bundle and updated setup/contributing/security docs.
+
 ### Added
+
+- **No-AI fast path** — deterministic owner-private actions are handled in the
+  Worker before queueing and do not wake an AI agent: `/menu`, `/start`,
+  `/help`, `/status`, `/pending`, `/pause`, `/resume`, `/cancel`, Telegram
+  session list/use/create/rename/archive/restore/delete-confirm, awaiting-input
+  rename, and chat-level approve/deny/option decisions. Structured intents
+  (`fastpath_decision`, `/newchat` first task, `fastpath_cancel`, and
+  `fastpath_session_delete`) queue once for Muse. Sessions and pending choices
+  live in D1 (`tg_sessions`, `tg_pending`, `tg_seen`,
+  `tg_session_tombstones`) and sync through authenticated `/sync/sessions`
+  (merge-safe, explicit `replace` when needed) and `/sync/pending` endpoints
+  plus `relay.py sync-sessions|sessions|sync-pending|pending` commands with
+  atomic local mirrors. See `docs/NO_AI_ACTIONS.md` for the implemented action
+  map and roadmap.
 
 - **Telegram chat sessions** — multiple named chats inside the bot, each with its
   own JSONL history (`sessions.json` + `sessions/<id>.jsonl` under
@@ -12,8 +35,8 @@ All notable changes to Muse Telegram Setup are recorded here.
   `templates/sessions.py` (installed as `~/workspace/telegram-bot/sessions.py`).
   The `💬 Chats` button and `/chats` list Telegram chats with tap-first `sess:*`
   buttons for new, switch, rename, archive/restore, and delete with explicit
-  confirmation; the `chats` cache refreshes after each change. A legacy
-  `history.jsonl` is migrated into session 1 "Main". Worker/D1 are unchanged.
+  confirmation; a legacy `history.jsonl` is migrated into session 1 "Main".
+  The no-AI fast path above adds D1 metadata/pending sync and Worker handling.
 
 ### Changed
 

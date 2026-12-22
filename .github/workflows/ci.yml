@@ -39,11 +39,27 @@ jobs:
       - name: Run Python unit tests
         run: python -m unittest discover -s tests/python -v
 
+      - name: Install Node tools
+        run: npm ci
+
       - name: Check Worker syntax
-        run: node --input-type=module --check < relay/worker.js
+        run: |
+          npm run bundle
+          git diff --exit-code -- relay/worker.bundle.js
+          node --input-type=module -e "import './relay/worker.js'"
+          node --check relay/worker.bundle.js
+          node --input-type=module -e "import('./relay/worker.bundle.js').then((m) => { if (typeof m.default?.fetch !== 'function' || typeof m.default?.scheduled !== 'function') process.exit(1); })"
 
       - name: Run Worker tests
         run: node --test
+
+      - name: Build Worker with cf
+        env:
+          OWNER_ID: "123456789"
+        run: |
+          npx cf workers types
+          npx cf build
+          npx cf deploy --dry-run
 
       - name: Validate JSON files
         run: |
