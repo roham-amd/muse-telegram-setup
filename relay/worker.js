@@ -186,6 +186,21 @@ function apiError(status, code, message) {
   );
 }
 
+const WAKE_KEY_HASH_RE = /^[0-9a-f]{64}$/;
+
+async function sha256Hex(text) {
+  const data = new TextEncoder().encode(text);
+  const digest = await crypto.subtle.digest("SHA-256", data);
+  return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join("");
+}
+
+function constantTimeHexEqual(a, b) {
+  if (typeof a !== "string" || typeof b !== "string" || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
 async function readJsonObjectBody(req) {
   const text = await req.text().catch(() => "");
   if (!text.trim()) return { ok: true, body: {} };
@@ -651,6 +666,17 @@ async function deleteSetting(env, key) {
   await env.DB.prepare("DELETE FROM settings WHERE key = ?").bind(key).run();
 }
 
+const PAUSED_CONTROL_PREDICATE = "sender_id = ? AND chat_type = 'private' AND command IN ('resume','status')";
+
+function ownerIdOf(env) {
+  const ownerRaw = env.OWNER_ID;
+  return typeof ownerRaw === "string" && /^-?\d+$/.test(ownerRaw) ? Number(ownerRaw) : ownerRaw;
+}
+
+function pausedQueueFilter(env) {
+  return { where: `AND ${PAUSED_CONTROL_PREDICATE}`, params: [ownerIdOf(env)] };
+}
+
 export async function readPauseState(env) {
   const { results } = await env.DB.prepare(
     "SELECT key, value FROM settings WHERE key IN (?, ?, ?)"
@@ -1078,13 +1104,11 @@ async function buildStatus(env) {
 
   let held = 0;
   if (paused) {
-    const ownerRaw = env.OWNER_ID;
-    const ownerId = typeof ownerRaw === "string" && /^-?\d+$/.test(ownerRaw) ? Number(ownerRaw) : ownerRaw;
     const heldRow = await env.DB.prepare(
       `SELECT COUNT(*) AS c FROM queue
        WHERE status = 'pending'
-         AND NOT (COALESCE(sender_id = ? AND chat_type = 'private' AND command IN ('resume','status'), 0) = 1)`
-    ).bind(ownerId).first();
+         AND NOT (COALESCE(${PAUSED_CONTROL_PREDICATE}, 0) = 1)`
+    ).bind(ownerIdOf(env)).first();
     held = Number(heldRow?.c ?? 0);
   }
 
@@ -1316,10 +1340,78 @@ export default {
       return new Response("ok");
     }
 
+    // Wake hook: authenticated only by the raw wake key, never the relay API key.
+    if (req.method === "POST" && url.pathname === "/wake-check") {
+      await ensureSchema(env);
+      const presented = req.headers.get("X-Muse-Wake-Key");
+      const storedHash = await getSetting(env, "wake_key_hash");
+      if (
+        typeof presented !== "string" || presented.length === 0 ||
+        typeof storedHash !== "string" || !WAKE_KEY_HASH_RE.test(storedHash)
+      ) {
+        return apiError(403, "forbidden", "Forbidden");
+      }
+      const presentedHash = await sha256Hex(presented);
+      if (!constantTimeHexEqual(presentedHash, storedHash)) {
+        return apiError(403, "forbidden", "Forbidden");
+      }
+
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      await reapExpiredQueueLeases(env, nowIso);
+      let pauseState;
+      try {
+        pauseState = await readPauseState(env);
+      } catch {
+        return apiError(503, "pause_state_unavailable", "Pause state is unavailable");
+      }
+      const { maxAttempts, wakeRetrySeconds } = cfg(env);
+      const wakeCutoffIso = new Date(nowMs - wakeRetrySeconds * 1000).toISOString();
+      const pauseFilter = pauseState.paused ? pausedQueueFilter(env) : { where: "", params: [] };
+      const updated = await env.DB.prepare(
+        `UPDATE queue
+         SET wake_at = ?
+         WHERE update_id IN (
+           SELECT update_id FROM queue
+           WHERE status = 'pending'
+             AND attempts < ?
+             AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+             AND (wake_at IS NULL OR wake_at <= ?)
+             ${pauseFilter.where}
+           ORDER BY update_id ASC
+           LIMIT 100
+         )
+         RETURNING update_id`
+      ).bind(nowIso, maxAttempts, nowIso, wakeCutoffIso, ...pauseFilter.params).all();
+      return Response.json({
+        schema_version: API_SCHEMA_VERSION,
+        wake: (updated?.results?.length ?? 0) > 0,
+      });
+    }
+
     // Muse pickup and setup: authenticated with the relay API key.
     const authed = req.headers.get("Authorization") === `Bearer ${env.RELAY_API_KEY}`;
     if (!authed) return new Response("forbidden", { status: 403 });
 
+    if (req.method === "POST" && url.pathname === "/wake-key") {
+      await ensureSchema(env);
+      const parsedBody = await readJsonObjectBody(req);
+      if (!parsedBody.ok) return apiError(400, "invalid_body", "request body must be a JSON object");
+      const hash = parsedBody.body.hash;
+      if (typeof hash !== "string" || !WAKE_KEY_HASH_RE.test(hash)) {
+        return apiError(400, "invalid_hash", "hash must be exactly 64 lowercase hex characters");
+      }
+      const nowIso = new Date().toISOString();
+      await setSetting(env, "wake_key_hash", hash, nowIso);
+      await setSetting(env, "wake_key_updated_at", nowIso, nowIso);
+      return Response.json({ schema_version: API_SCHEMA_VERSION, ok: true });
+    }
+    if (req.method === "DELETE" && url.pathname === "/wake-key") {
+      await ensureSchema(env);
+      await deleteSetting(env, "wake_key_hash");
+      await deleteSetting(env, "wake_key_updated_at");
+      return Response.json({ schema_version: API_SCHEMA_VERSION, ok: true });
+    }
     if (req.method === "POST" && url.pathname === "/setup") {
       await ensureSchema(env);
       const result = await tg(env, "setWebhook", {
@@ -1388,16 +1480,11 @@ export default {
       await reapExpiredQueueLeases(env, nowIso);
       const claimToken = crypto.randomUUID();
       const leaseExpiresAt = new Date(nowMs + claimLeaseSeconds * 1000).toISOString();
-      const ownerRaw = env.OWNER_ID;
-      const ownerId = typeof ownerRaw === "string" && /^-?\d+$/.test(ownerRaw) ? Number(ownerRaw) : ownerRaw;
+      const pauseFilter = pauseState.paused ? pausedQueueFilter(env) : { where: "", params: [] };
       const rows = await claimQueueRows(env, {
         limit, nowIso, claimToken, leaseExpiresAt, maxAttempts,
-        ...(pauseState.paused
-          ? {
-              extraWhere: "AND sender_id = ? AND chat_type = 'private' AND command IN ('resume','status')",
-              extraParams: [ownerId],
-            }
-          : {}),
+        extraWhere: pauseFilter.where,
+        extraParams: pauseFilter.params,
       });
       if (rows.length === 0) {
         return Response.json({

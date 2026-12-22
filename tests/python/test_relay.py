@@ -1,10 +1,12 @@
 """Offline tests for the custom Telegram relay helper CLI."""
 
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
 import sys
+import tempfile
 import unittest
 import urllib.error
 import urllib.request
@@ -209,6 +211,42 @@ class RelayCliTests(unittest.TestCase):
 
     def test_queue_still_works(self):
         self.assert_single_request(["queue"], "/queue", "GET", None)
+
+    def test_wake_key_hashes_stripped_file_without_leaking_raw_key(self):
+        raw_key = "raw-wake-key-do-not-print"
+        with tempfile.TemporaryDirectory() as tmp:
+            key_path = Path(tmp) / "wake.key"
+            key_path.write_text(raw_key + "\n", encoding="utf-8")
+            expected_hash = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
+            response = b'{"schema_version":1,"ok":true}'
+            opener, stdout, stderr, build_opener = invoke(
+                ["wake-key", "--hash-file", str(key_path)], response
+            )
+        self.assertEqual(len(opener.requests), 1)
+        details = request_details(opener.requests[0])
+        self.assertEqual(details["url"], "https://YOUR_WORKER_HOST/wake-key")
+        self.assertEqual(details["method"], "POST")
+        self.assertEqual(details["headers"]["user-agent"], "Muse-Telegram-Relay/1.1")
+        self.assertEqual(details["headers"]["content-type"], "application/json")
+        self.assertEqual(details["headers"]["authorization"], "Bearer hsurr:test")
+        self.assertEqual(details["body"], {"hash": expected_hash})
+        self.assertEqual(json.loads(stdout), json.loads(response))
+        self.assertEqual(stderr, "")
+        raw_body = opener.requests[0].data.decode("utf-8")
+        self.assertNotIn(raw_key, raw_body)
+        self.assertNotIn(raw_key, stdout)
+        self.assertNotIn(raw_key, stderr)
+        handlers = build_opener.call_args.args[0]
+        self.assertIsInstance(handlers, relay.NoRedirect)
+
+    def test_wake_key_clear_deletes_key(self):
+        self.assert_single_request(
+            ["wake-key-clear"],
+            "/wake-key",
+            "DELETE",
+            None,
+            response=b'{"schema_version":1,"ok":true}',
+        )
 
     def test_setup_and_teardown_still_work(self):
         self.assert_single_request(["setup"], "/setup", "POST", {})

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Call Your Cloudflare Telegram relay queue with the stored relay key."""
-import argparse, json, sys, urllib.error, urllib.parse, urllib.request
+import argparse, hashlib, json, sys, urllib.error, urllib.parse, urllib.request
 sys.path.insert(0, "/opt/muse/skills/custom-connector-setup/bin")
 from dynamic_credentials import add_surrogate_to_request, read_json_response
 
@@ -20,7 +20,11 @@ def request(method, path, payload=None):
         with urllib.request.build_opener(NoRedirect()).open(req, timeout=30) as response:
             print(json.dumps(read_json_response(response)))
     except urllib.error.HTTPError as e:
-        print(json.dumps({"ok": False, "status": e.code, "error": e.read().decode(errors="replace")[:500]}))
+        try:
+            error_body = e.read().decode(errors="replace")[:500]
+        finally:
+            e.close()
+        print(json.dumps({"ok": False, "status": e.code, "error": error_body}))
         raise SystemExit(1)
 
 def parse_json_object(raw, flag):
@@ -38,6 +42,18 @@ def add_optional(payload, fields):
     for name, value in fields:
         if value is not None:
             payload[name] = value
+
+def hash_key_file(path):
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            key = handle.read().strip()
+    except (OSError, UnicodeDecodeError):
+        print(json.dumps({"ok": False, "error": "cannot read --hash-file"}), file=sys.stderr)
+        raise SystemExit(1)
+    if not key:
+        print(json.dumps({"ok": False, "error": "--hash-file is empty"}), file=sys.stderr)
+        raise SystemExit(1)
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
 def main():
     parser = argparse.ArgumentParser()
@@ -76,6 +92,9 @@ def main():
     outbound_edit.add_argument("--correlation-id", default=None)
     outbound_status = sub.add_parser("outbound-status")
     outbound_status.add_argument("key")
+    wake_key = sub.add_parser("wake-key")
+    wake_key.add_argument("--hash-file", required=True)
+    sub.add_parser("wake-key-clear")
     sub.add_parser("setup")
     sub.add_parser("teardown")
     args = parser.parse_args()
@@ -115,6 +134,10 @@ def main():
         request("POST", "/outbound", payload)
     elif args.command == "outbound-status":
         request("GET", "/outbound?idempotency_key=" + urllib.parse.quote(args.key))
+    elif args.command == "wake-key":
+        request("POST", "/wake-key", {"hash": hash_key_file(args.hash_file)})
+    elif args.command == "wake-key-clear":
+        request("DELETE", "/wake-key")
     elif args.command == "setup":
         request("POST", "/setup", {})
     elif args.command == "teardown":
