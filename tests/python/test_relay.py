@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -379,6 +380,168 @@ class RelayCliTests(unittest.TestCase):
     def test_setup_and_teardown_still_work(self):
         self.assert_single_request(["setup"], "/setup", "POST", {})
         self.assert_single_request(["teardown"], "/teardown", "POST", {})
+
+    def test_sync_sessions_reads_file_and_posts(self):
+        data = {
+            "version": 1,
+            "active_id": "s1",
+            "next_number": 2,
+            "sessions": [{"id": "s1", "number": 1, "title": "Main", "archived": False}],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sessions.json"
+            path.write_text(json.dumps(data), encoding="utf-8")
+            self.assert_single_request(["sync-sessions", "--file", str(path)], "/sync/sessions", "POST", data)
+            self.assert_single_request(
+                ["sync-sessions", "--replace", "--file", str(path)],
+                "/sync/sessions",
+                "POST",
+                {**data, "replace": True},
+            )
+
+    def test_sync_pending_reads_actions_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "pending_actions.json"
+            path.write_text(json.dumps({
+                "actions": {"a1": {"description": "One"}},
+                "awaiting": {"kind": "session_rename"},
+                "notified_approval_ids": ["x"],
+            }), encoding="utf-8")
+            self.assert_single_request(
+                ["sync-pending", "--file", str(path)],
+                "/sync/pending",
+                "POST",
+                {"actions": {"a1": {"description": "One"}}},
+            )
+
+    def test_sessions_write_merges_and_preserves_extra_keys(self):
+        response = {
+            "ok": True,
+            "synced": True,
+            "active_id": "s2",
+            "next_number": 3,
+            "sessions": [{"id": "s2", "number": 2, "title": "Work", "archived": False}],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sessions.json"
+            path.write_text(json.dumps({
+                "version": 1, "active_id": "s1", "next_number": 2,
+                "sessions": [{"id": "s1", "number": 1, "title": "Main", "archived": False}],
+                "note": "keep",
+            }), encoding="utf-8")
+            opener, stdout, stderr, _ = invoke(
+                ["sessions", "--write", "--file", str(path)], json.dumps(response).encode()
+            )
+            self.assertEqual(len(opener.requests), 1)
+            self.assertEqual(stderr, "")
+            written = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(written["note"], "keep")
+            self.assertEqual(written["active_id"], "s2")
+            self.assertEqual(written["next_number"], 3)
+            self.assertEqual(written["sessions"], response["sessions"])
+
+    def test_sessions_write_unsynced_exits_without_writing(self):
+        response = {"ok": True, "synced": False, "active_id": None, "next_number": None, "sessions": []}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sessions.json"
+            original = json.dumps({"version": 1, "active_id": "s1", "next_number": 2, "sessions": []})
+            path.write_text(original, encoding="utf-8")
+            opener = FakeOpener([json.dumps(response).encode()])
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with mock.patch.object(urllib.request, "build_opener", return_value=opener), \
+                    mock.patch.object(sys, "argv", ["relay.py", "sessions", "--write", "--file", str(path)]), \
+                    contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                with self.assertRaises(SystemExit) as raised:
+                    relay.main()
+            self.assertNotEqual(raised.exception.code, 0)
+            self.assertEqual(path.read_text(encoding="utf-8"), original)
+            self.assertIn("not synced", stderr.getvalue())
+
+    def test_pending_write_preserves_awaiting_and_notified(self):
+        response = {
+            "ok": True,
+            "synced": True,
+            "actions": {"a2": {"description": "Two", "status": "approved"}},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "pending_actions.json"
+            path.write_text(json.dumps({
+                "actions": {"a1": {"description": "Old"}},
+                "awaiting": {"kind": "appchat_rename", "expires_at": "2999-01-01T00:00:00Z"},
+                "notified_approval_ids": ["keep-me"],
+            }), encoding="utf-8")
+            opener, stdout, stderr, _ = invoke(
+                ["pending", "--write", "--file", str(path)], json.dumps(response).encode()
+            )
+            self.assertEqual(len(opener.requests), 1)
+            self.assertEqual(stderr, "")
+            written = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(written["actions"], response["actions"])
+            self.assertEqual(written["awaiting"]["kind"], "appchat_rename")
+            self.assertEqual(written["notified_approval_ids"], ["keep-me"])
+
+    def test_pending_write_unsynced_exits_without_writing(self):
+        response = {"ok": True, "synced": False, "actions": {}}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "pending_actions.json"
+            original = json.dumps({"actions": {"a1": {}}, "awaiting": None, "notified_approval_ids": []})
+            path.write_text(original, encoding="utf-8")
+            opener = FakeOpener([json.dumps(response).encode()])
+            with mock.patch.object(urllib.request, "build_opener", return_value=opener), \
+                    mock.patch.object(sys, "argv", ["relay.py", "pending", "--write", "--file", str(path)]), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as raised:
+                    relay.main()
+            self.assertNotEqual(raised.exception.code, 0)
+            self.assertEqual(path.read_text(encoding="utf-8"), original)
+
+    def test_sync_file_errors_exit_before_http(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "missing.json"
+            bad = Path(tmp) / "bad.json"
+            bad.write_text("{bad", encoding="utf-8")
+            wrong = Path(tmp) / "wrong.json"
+            wrong.write_text(json.dumps({"actions": []}), encoding="utf-8")
+            for argv in (
+                ["relay.py", "sync-sessions", "--file", str(missing)],
+                ["relay.py", "sync-sessions", "--file", str(bad)],
+                ["relay.py", "sync-pending", "--file", str(missing)],
+                ["relay.py", "sync-pending", "--file", str(wrong)],
+            ):
+                opener = FakeOpener([])
+                stderr = io.StringIO()
+                with mock.patch.object(urllib.request, "build_opener", return_value=opener), \
+                        mock.patch.object(sys, "argv", argv), \
+                        contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+                    with self.assertRaises(SystemExit) as raised:
+                        relay.main()
+                self.assertNotEqual(raised.exception.code, 0)
+                self.assertEqual(opener.requests, [])
+                self.assertIn("error", stderr.getvalue())
+
+    def test_telegram_bot_dir_env_used_for_default_paths(self):
+        response = {
+            "ok": True,
+            "synced": True,
+            "active_id": "s1",
+            "next_number": 2,
+            "sessions": [{"id": "s1", "number": 1, "title": "Main", "archived": False}],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sessions.json"
+            path.write_text(json.dumps({
+                "version": 1, "active_id": "s9", "next_number": 9,
+                "sessions": [{"id": "s9", "number": 9, "title": "Old", "archived": False}],
+            }), encoding="utf-8")
+            with mock.patch.dict(os.environ, {"TELEGRAM_BOT_DIR": tmp}):
+                opener, stdout, stderr, _ = invoke(
+                    ["sessions", "--write"], json.dumps(response).encode()
+                )
+            self.assertEqual(len(opener.requests), 1)
+            self.assertEqual(stderr, "")
+            written = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(written["active_id"], "s1")
 
     def test_malformed_error_exits_before_http(self):
         opener = FakeOpener([])

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Call Your Cloudflare Telegram relay queue with the stored relay key."""
-import argparse, hashlib, json, re, sys, urllib.error, urllib.parse, urllib.request
+import argparse, contextlib, hashlib, json, os, re, sys, tempfile, time, urllib.error, urllib.parse, urllib.request
 from pathlib import Path
 sys.path.insert(0, "/opt/muse/skills/custom-connector-setup/bin")
 from dynamic_credentials import add_surrogate_to_request, read_json_response
@@ -9,6 +9,113 @@ BASE = "https://YOUR_WORKER_HOST"
 HOST = "YOUR_WORKER_HOST"
 ACTION_STATUSES = ["started", "succeeded", "failed", "unknown"]
 TELEGRAM_TEXT_LIMIT = 4096
+
+
+def telegram_bot_dir():
+    raw = os.environ.get("TELEGRAM_BOT_DIR")
+    if raw:
+        return Path(raw).expanduser()
+    return Path.home() / "workspace" / "telegram-bot"
+
+
+def read_json_file(path, label):
+    try:
+        raw = Path(path).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        print(json.dumps({"ok": False, "error": f"cannot read {label}"}), file=sys.stderr)
+        raise SystemExit(1)
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        print(json.dumps({"ok": False, "error": f"{label} must be valid JSON"}), file=sys.stderr)
+        raise SystemExit(1)
+    if not isinstance(data, dict):
+        print(json.dumps({"ok": False, "error": f"{label} must be a JSON object"}), file=sys.stderr)
+        raise SystemExit(1)
+    return data
+
+
+def atomic_write_json(path, data):
+    path = Path(path)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}-", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(data, handle, indent=2, ensure_ascii=False)
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_name, path)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+    except OSError:
+        print(json.dumps({"ok": False, "error": f"cannot write {path.name}"}), file=sys.stderr)
+        raise SystemExit(1)
+
+
+def _sessions_lock_path(base):
+    key = hashlib.sha256(str(Path(base).resolve()).encode("utf-8")).hexdigest()[:24]
+    return Path(tempfile.gettempdir()) / f"muse-telegram-sessions-{key}.lock"
+
+
+def _try_lock(handle):
+    if os.name == "nt":
+        import msvcrt
+        handle.seek(0)
+        try:
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            return True
+        except OSError:
+            return False
+    import fcntl
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+
+
+def _unlock(handle):
+    if os.name == "nt":
+        import msvcrt
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+@contextlib.contextmanager
+def sessions_state_lock(base, timeout=30.0):
+    path = _sessions_lock_path(base)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = open(path, "a+b")
+    acquired = False
+    try:
+        if os.name == "nt":
+            handle.seek(0, os.SEEK_END)
+            if handle.tell() == 0:
+                handle.write(b"\0")
+                handle.flush()
+        deadline = time.monotonic() + timeout
+        while not _try_lock(handle):
+            if time.monotonic() >= deadline:
+                print(json.dumps({"ok": False, "error": "busy"}), file=sys.stderr)
+                raise SystemExit(1)
+            time.sleep(0.02)
+        acquired = True
+        yield
+    finally:
+        try:
+            if acquired:
+                _unlock(handle)
+        finally:
+            handle.close()
 
 
 def escape_html(text):
@@ -217,7 +324,9 @@ def request(method, path, payload=None):
     add_surrogate_to_request(req, "custom.telegram-relay", allowed_hosts=[HOST])
     try:
         with urllib.request.build_opener(NoRedirect()).open(req, timeout=30) as response:
-            print(json.dumps(read_json_response(response)))
+            data = read_json_response(response)
+            print(json.dumps(data))
+            return data
     except urllib.error.HTTPError as e:
         try:
             error_body = e.read().decode(errors="replace")[:500]
@@ -316,6 +425,17 @@ def main():
     wake_key = sub.add_parser("wake-key")
     wake_key.add_argument("--hash-file", required=True)
     sub.add_parser("wake-key-clear")
+    sync_sessions = sub.add_parser("sync-sessions")
+    sync_sessions.add_argument("--file", default=str(telegram_bot_dir() / "sessions.json"))
+    sync_sessions.add_argument("--replace", action="store_true", help="replace Worker sessions with this snapshot")
+    sessions_cmd = sub.add_parser("sessions")
+    sessions_cmd.add_argument("--write", action="store_true", help="mirror Worker sessions into sessions.json")
+    sessions_cmd.add_argument("--file", default=str(telegram_bot_dir() / "sessions.json"))
+    sync_pending = sub.add_parser("sync-pending")
+    sync_pending.add_argument("--file", default=str(telegram_bot_dir() / "pending_actions.json"))
+    pending_cmd = sub.add_parser("pending")
+    pending_cmd.add_argument("--write", action="store_true", help="mirror Worker pending decisions into pending_actions.json")
+    pending_cmd.add_argument("--file", default=str(telegram_bot_dir() / "pending_actions.json"))
     sub.add_parser("setup")
     sub.add_parser("teardown")
     args = parser.parse_args()
@@ -399,6 +519,48 @@ def main():
         request("POST", "/wake-key", {"hash": hash_key_file(args.hash_file)})
     elif args.command == "wake-key-clear":
         request("DELETE", "/wake-key")
+    elif args.command == "sync-sessions":
+        data = read_json_file(args.file, "--file")
+        payload = dict(data)
+        if args.replace:
+            payload["replace"] = True
+        request("POST", "/sync/sessions", payload)
+    elif args.command == "sessions":
+        data = request("GET", "/sync/sessions")
+        if args.write:
+            if not data or not data.get("synced"):
+                print(json.dumps({"ok": False, "error": "sessions are not synced"}), file=sys.stderr)
+                raise SystemExit(1)
+            if not isinstance(data.get("active_id"), str) or not isinstance(data.get("next_number"), int) or not isinstance(data.get("sessions"), list):
+                print(json.dumps({"ok": False, "error": "invalid sessions response"}), file=sys.stderr)
+                raise SystemExit(1)
+            path = Path(args.file)
+            with sessions_state_lock(path.parent):
+                current = read_json_file(path, "--file") if path.exists() else {}
+                current.update({"version": 1, "active_id": data["active_id"],
+                                "next_number": data["next_number"], "sessions": data["sessions"]})
+                atomic_write_json(path, current)
+    elif args.command == "sync-pending":
+        data = read_json_file(args.file, "--file")
+        actions = data.get("actions", {})
+        if not isinstance(actions, dict):
+            print(json.dumps({"ok": False, "error": "actions must be a JSON object"}), file=sys.stderr)
+            raise SystemExit(1)
+        request("POST", "/sync/pending", {"actions": actions})
+    elif args.command == "pending":
+        data = request("GET", "/sync/pending")
+        if args.write:
+            if not data or not data.get("synced"):
+                print(json.dumps({"ok": False, "error": "pending actions are not synced"}), file=sys.stderr)
+                raise SystemExit(1)
+            actions = data.get("actions")
+            if not isinstance(actions, dict):
+                print(json.dumps({"ok": False, "error": "invalid pending response"}), file=sys.stderr)
+                raise SystemExit(1)
+            path = Path(args.file)
+            current = read_json_file(path, "--file") if path.exists() else {}
+            current["actions"] = actions
+            atomic_write_json(path, current)
     elif args.command == "setup":
         request("POST", "/setup", {})
     elif args.command == "teardown":

@@ -26,6 +26,10 @@ python3 ~/workspace/custom-connectors/custom.telegram-relay/bin/relay.py markdow
 python3 ~/workspace/custom-connectors/custom.telegram-relay/bin/relay.py markdown --file PATH [--chunk-size N]
 python3 ~/workspace/custom-connectors/custom.telegram-relay/bin/relay.py wake-key --hash-file PATH
 python3 ~/workspace/custom-connectors/custom.telegram-relay/bin/relay.py wake-key-clear
+python3 ~/workspace/custom-connectors/custom.telegram-relay/bin/relay.py sync-sessions [--replace] [--file PATH]
+python3 ~/workspace/custom-connectors/custom.telegram-relay/bin/relay.py sessions [--write] [--file PATH]
+python3 ~/workspace/custom-connectors/custom.telegram-relay/bin/relay.py sync-pending [--file PATH]
+python3 ~/workspace/custom-connectors/custom.telegram-relay/bin/relay.py pending [--write] [--file PATH]
 python3 ~/workspace/custom-connectors/custom.telegram-relay/bin/relay.py setup
 python3 ~/workspace/custom-connectors/custom.telegram-relay/bin/relay.py teardown
 ```
@@ -42,7 +46,7 @@ python3 ~/workspace/custom-connectors/custom.telegram-relay/bin/relay.py teardow
 - `ack --token TOKEN u:<update_id> [...]` marks processed claimed items `done`. It requires the `claim_token` from the claim that returned those keys. Only ack after handling is recorded in Telegram state and history.
 - `ack` and `fail` return HTTP 200 with authoritative per-key results: `results` lists each key's `outcome`, plus summary arrays (`acknowledged`/`already_done`/`rejected` for ack; `retried`/`dead`/`rejected` for fail); result items include the resulting `status`, and fail retries include `attempts` and `next_attempt_at`. Check the per-key entries rather than resending a whole batch. Rejections include `reason` such as `wrong_lease`, `not_found`, `invalid_key`, or `invalid_transition`; a stale claim token cannot ack or fail an item reclaimed by another run.
 - `fail --token TOKEN --error JSON u:<update_id> [...]` reports a processing error. `--error` must be a JSON object with string `code` and `message` and optional `retry_after` seconds and optional `retryable` boolean (the permanent allowlist and attempt cap govern dead-lettering; stored dead-letter errors have `retryable:false`). Permanent codes `invalid_payload`, `chat_not_found`, and `bot_blocked` dead-letter immediately; other errors retry with backoff until the maximum attempts, then dead-letter.
-- While the Worker pause flag is set, `claim` returns only the owner's private `/resume` and `/status` updates; other queued updates stay held until resume.
+- While the Worker pause flag is set, the Worker fast path handles `/status`, `/pause`, and `/resume` without queueing; other queued updates stay held until resume. The claim filter still allows legacy owner-private `/resume` and `/status` rows.
 
 ### Status, doctor, and trace
 
@@ -72,6 +76,13 @@ python3 ~/workspace/custom-connectors/custom.telegram-relay/bin/relay.py teardow
 - `setup` asks the relay to set the Telegram webhook using its Cloudflare secrets; the response preserves Telegram's fields and adds `schema_version: 1`. `teardown` deletes the webhook and restores direct Telegram polling as rollback; its response likewise preserves Telegram's fields and adds `schema_version: 1`.
 - While the webhook is set, do not call Telegram `getUpdates`; it conflicts with webhook delivery.
 - On 403, first check the helper sent the credential and the custom User-Agent. Only reconnect with `credentials.request_api_access` and `"reconnect": true` when a request that carried the credential is still rejected. HTTP errors print JSON (`ok`, `status`, `error`) and exit nonzero.
+
+### No-AI fast path sync
+
+- `POST /sync/sessions` / `relay.py sync-sessions` uploads `sessions.json` (`active_id`, `next_number`, `sessions`) into D1. By default the Worker merges safely: newer `updated_at` wins, Worker-only sessions are kept, Worker tombstones block stale resurrection, and newer Worker active state is preserved; use `--replace` only for an explicit authoritative replace (for example after a Muse-side session delete). `GET /sync/sessions` / `relay.py sessions [--write]` reads it back and optionally mirrors it into `sessions.json` atomically under the sessions helper lock (honoring `TELEGRAM_BOT_DIR`).
+- `POST /sync/pending` / `relay.py sync-pending` uploads `pending_actions.json` `actions` into D1 with status normalization, deletes actions absent from the snapshot, and never resurrects Worker-recorded decisions over a stale pending snapshot. `GET /sync/pending` / `relay.py pending [--write]` reads decisions back and optionally mirrors `actions` into `pending_actions.json` atomically while preserving local `awaiting` and `notified_approval_ids`.
+- `--write` exits nonzero with a JSON error on stderr when the Worker reports `synced: false` or an invalid response, and malformed/missing input files fail before any HTTP call.
+- After deploying a fast-path Worker, run `sync-sessions` and `sync-pending` once. Deterministic owner-private actions (menu, help, status, pending, pause/resume, and Telegram session management) then run in the Worker without AI queueing; structured intents (`fastpath_decision`, `fastpath_newchat` first task, `fastpath_cancel`, `fastpath_session_delete`) queue once for Muse.
 
 ## Related skills
 

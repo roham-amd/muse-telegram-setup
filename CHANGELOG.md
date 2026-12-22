@@ -6,14 +6,28 @@ All notable changes to Muse Telegram Setup are recorded here.
 
 ### Added
 
+- **No-AI fast path** — deterministic owner-private actions are handled in the
+  Worker before queueing and do not wake an AI agent: `/menu`, `/start`,
+  `/help`, `/status`, `/pending`, `/pause`, `/resume`, `/cancel`, Telegram
+  session list/use/create/rename/archive/restore/delete-confirm, awaiting-input
+  rename, and chat-level approve/deny/option decisions. Structured intents
+  (`fastpath_decision`, `/newchat` first task, `fastpath_cancel`, and
+  `fastpath_session_delete`) queue once for Muse. Sessions and pending choices
+  live in D1 (`tg_sessions`, `tg_pending`, `tg_seen`,
+  `tg_session_tombstones`) and sync through authenticated `/sync/sessions`
+  (merge-safe, explicit `replace` when needed) and `/sync/pending` endpoints
+  plus `relay.py sync-sessions|sessions|sync-pending|pending` commands with
+  atomic local mirrors. See `docs/NO_AI_ACTIONS.md` for the implemented action
+  map and roadmap.
+
 - **Telegram chat sessions** — multiple named chats inside the bot, each with its
   own JSONL history (`sessions.json` + `sessions/<id>.jsonl` under
   `~/workspace/telegram-bot/`), managed by the stdlib helper
   `templates/sessions.py` (installed as `~/workspace/telegram-bot/sessions.py`).
   The `💬 Chats` button and `/chats` list Telegram chats with tap-first `sess:*`
   buttons for new, switch, rename, archive/restore, and delete with explicit
-  confirmation; the `chats` cache refreshes after each change. A legacy
-  `history.jsonl` is migrated into session 1 "Main". Worker/D1 are unchanged.
+  confirmation; a legacy `history.jsonl` is migrated into session 1 "Main".
+  The no-AI fast path above adds D1 metadata/pending sync and Worker handling.
 
 ### Changed
 

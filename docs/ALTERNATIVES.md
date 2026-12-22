@@ -87,8 +87,9 @@ items.
   briefly enables idempotent ack retries, status counts, and latency data, with
   retention purge bounding D1 growth.
 - **Claim/release churn for pause** — rejected; `/resume` could be buried behind
-  a backlog larger than the claim limit. The Worker-owned pause flag with a
-  paused-claim filter keeps control commands claimable.
+  a backlog larger than the claim limit. The Worker-owned pause flag with the
+  fast path for `/status`, `/pause`, and `/resume` plus the paused-claim filter
+  for legacy control rows keeps pause responsive.
 - **Assuming the wake hook works without a spike** — rejected; see the
   conditional wake-hook section above.
 

@@ -19,9 +19,9 @@ buttons, lease renewal, scheduled outbound, Markdown rendering, and richer
 | Component | Path | Responsibility |
 | --- | --- | --- |
 | Cloudflare Worker | [`relay/worker.js`](../relay/worker.js) | Single paste-deployable ES module with no imports. Verifies the Telegram webhook, enforces the owner lock, performs instant acknowledgements and cached-screen responses, owns the pause flag, serves queue/outbound/status/doctor/trace/actions/recovery/setup APIs and Telegram recovery callbacks, delivers outbound text/edit messages and Worker-cron scheduled text, and runs cron maintenance. |
-| D1 database (`DB`) | Created in the Cloudflare dashboard | Stores `settings`, `queue`, `outbound`, `actions`, and `cache`. |
+| D1 database (`DB`) | Created in the Cloudflare dashboard | Stores `settings`, `queue`, `outbound`, `actions`, `cache`, and the fast-path tables `tg_sessions`, `tg_pending`, `tg_seen`, and `tg_session_tombstones`. |
 | Telegram Bot API | `api.telegram.org` | Delivers webhook updates to the Worker and receives messages/edits, recovery callback answers/details, and `setWebhook`/`deleteWebhook` calls from the Worker. |
-| Relay connector helper | [`connectors/custom.telegram-relay/bin/relay.py`](../connectors/custom.telegram-relay/bin/relay.py) | Calls the Worker with the stored relay credential (`Authorization: Bearer`). Subcommands: `doctor`, `claim`, `renew`, `ack`, `fail`, `status`, `trace`, `action-set`, `actions`, `cache`, `outbound text`, `outbound edit`, `outbound-status`, `markdown`, `wake-key`, `wake-key-clear`, `queue`, `setup`, `teardown`. |
+| Relay connector helper | [`connectors/custom.telegram-relay/bin/relay.py`](../connectors/custom.telegram-relay/bin/relay.py) | Calls the Worker with the stored relay credential (`Authorization: Bearer`). Subcommands: `doctor`, `claim`, `renew`, `ack`, `fail`, `status`, `trace`, `action-set`, `actions`, `cache`, `outbound text`, `outbound edit`, `outbound-status`, `markdown`, `wake-key`, `wake-key-clear`, `sync-sessions`, `sessions`, `sync-pending`, `pending`, `queue`, `setup`, `teardown`. |
 | Telegram bot connector helper | [`connectors/custom.telegram-bot/bin/telegram_bot.py`](../connectors/custom.telegram-bot/bin/telegram_bot.py) | Calls arbitrary Bot API methods, uploads files, and downloads files. Media (photos, documents, voice, audio, video) stays on this connector in v1.2. |
 | Muse skill | [`skill/telegram_bot_control/SKILL.md`](../skill/telegram_bot_control/SKILL.md) | Operating rules: owner lock, claim/ack/fail, outbound usage, pause mirroring, confirmations, cache, chat and group management. |
 | Scheduled job | [`templates/scheduled-job.md`](../templates/scheduled-job.md) | Muse's relay-mode job body that calls `claim`, renews long leases, uses the action ledger, handles updates, edits cards / sends scheduled text through outbound, and acks with the claim token. Runs every minute by default, or every 15 minutes as an opt-in hook-mode backstop. |
@@ -42,20 +42,32 @@ while the scheduled job runs every 15 minutes as a backstop (section 12).
 sequenceDiagram
     participant TG as Telegram
     participant W as Cloudflare Worker
-    participant D as D1 (settings, queue, outbound, cache)
+    participant D as D1 (settings, queue, outbound, cache, fast-path tables)
     participant M as Muse (1-min scheduled job)
 
     TG->>W: POST /telegram (X-Telegram-Bot-Api-Secret-Token)
     W->>W: Verify secret + owner check
     W->>D: ensureSchema()
-    W->>D: INSERT OR IGNORE queue (update_id, payload, status='pending', sender_id, chat_type, command)
-    alt duplicate update_id
-        W-->>TG: 200 ok (no second ack)
-    else new owner update
-        W->>D: Read pause state; toggle flag on private /pause or /resume
-        W->>TG: Immediate ack / cached screen / pause notice (or hold silently)
-        W->>D: UPDATE queue SET ack_message_id
-        W-->>TG: 200 ok
+    alt owner private fast-path update
+        W->>D: INSERT OR IGNORE tg_seen claim (or check existing queue row)
+        W->>W: handleFastPath (cards, session/pending mutations, pause/resume)
+        alt handled without AI queue
+            W-->>TG: 200 ok (card already sent/edited; structured intents queued once inside)
+        else fallback or held while paused
+            W->>D: Batch DELETE tg_seen claim + INSERT OR IGNORE queue
+            W->>TG: Immediate ack / cached screen / pause notice (or hold silently)
+            W->>D: UPDATE queue SET ack_message_id
+            W-->>TG: 200 ok
+        end
+    else other owner update
+        W->>D: INSERT OR IGNORE queue (update_id, payload, status='pending', sender_id, chat_type, command)
+        alt duplicate update_id
+            W-->>TG: 200 ok (no second ack)
+        else new update
+            W->>TG: Immediate ack / cached screen (or hold silently while paused)
+            W->>D: UPDATE queue SET ack_message_id
+            W-->>TG: 200 ok
+        end
     end
 
     M->>W: relay.py claim (POST /claim, Bearer)
@@ -277,35 +289,39 @@ pending `origin='sweeper'` edits on the same card `superseded`.
 ## 5. Pause and resume lifecycle
 
 The Worker-owned flag `settings.paused` is the single source of truth. The
-skill never flips it; it records claimed `/pause` and `/resume` updates and
-mirrors `paused` / `paused_since` from `/status`.
+skill never flips it; it mirrors `paused` / `paused_since` from `/status`.
+`/pause` and `/resume` are handled entirely by the Worker fast path and are not
+queued.
 
 ```mermaid
 stateDiagram-v2
     [*] --> running
-    running --> paused: owner private /pause webhook<br/>paused=1, paused_since=now, paused_notice_sent=0<br/>confirmation sent, command queued
+    running --> paused: owner private /pause webhook<br/>paused=1, paused_since=now, paused_notice_sent=0<br/>confirmation sent, not queued
     paused --> paused: other owner updates held, no ack/cache/menu<br/>first held update sends one notice per episode
-    paused --> paused: /status and /resume still claimable (owner private)
-    paused --> running: owner private /resume webhook<br/>paused=0, resumed_at=now, confirmation sent, command claimable
+    paused --> paused: /status fast-pathed; /pause idempotent
+    paused --> running: owner private /resume webhook<br/>paused=0, resumed_at=now, confirmation sent, not queued
 ```
 
-- On the owner's private `/pause` (also `/pause@BotName`), the webhook sets
-  `paused='1'`, `paused_since=now`, `paused_notice_sent='0'`, sends one
-  confirmation ("⏸ Paused — messages will be held until /resume."), records its
-  message id as `ack_message_id`, and still queues the `/pause` update (held
-  while paused). Repeated `/pause` while already paused is idempotent: no state
-  reset, command queued/held.
-- On the owner's private `/resume` while paused, the webhook sets `paused='0'`,
-  `resumed_at=now`, sends "▶️ Resumed — working through queued messages.",
-  records its message id, and queues the update, which is claimable immediately.
+- On the owner's private `/pause` (also `/pause@BotName`), the fast path sets
+  `paused='1'`, `paused_since=now`, `paused_notice_sent='0'`, and sends one
+  confirmation ("⏸ Paused — messages will be held until /resume."). The update
+  is not queued. Repeated `/pause` while already paused is idempotent: no state
+  reset; it sends the queued notice only if none was sent yet.
+- On the owner's private `/resume` while paused, the fast path sets `paused='0'`
+  and `resumed_at=now`, and sends "▶️ Resumed — working through queued
+  messages." The update is not queued; the held backlog stays pending and is
+  claimable on the next claim or wake-check.
 - While paused, other owner updates are still inserted and queued, but no "Got
   it" card is sent and no cached screen or menu is served. Callback queries are
   answered "Paused — queued" without editing the message. The first held owner
   update in an episode sends one "⏸ Paused — queued. Send /resume to continue."
   notice and sets `paused_notice_sent='1'` (one notice per episode, not per
   message); held items keep `ack_message_id` null. `/status` (including the
-  `● Status` reply-keyboard label, which maps to command `status` at insert
-  time) and `/resume` are the only claimable updates while paused.
+  `● Status` reply-keyboard label) is fast-pathed while paused; deterministic
+  actions held during pause (for example `/chats` or `sess:*`) remain queued and
+  Muse handles them after resume with the fallback session rules, then syncs
+  sessions back. The paused claim filter still allows legacy queued `/resume`
+  and `/status` rows.
 - `/claim` returns `503` and claims nothing if reading the pause flag fails.
 - Sweeper: stale notices are skipped entirely while paused. After a resume,
   the entire stale-notice sweep is skipped while `resumed_at` is newer than
@@ -513,7 +529,7 @@ Auth model:
 | --- | --- | --- |
 | `GET /health` | none | Minimal health check: `{ok, service, schema_version, worker_version}`. |
 | `GET /doctor` | Bearer | v1.2 health checklist: secret presence only, owner lock, schema/migration, cron heartbeat, Telegram bot identity, webhook URL, bot commands, plus manual `/menu` steps. Always HTTP 200 with `ok` and `checks`; no secret values. |
-| `POST /telegram` | Telegram secret header | Webhook intake: owner lock, insert-first dedupe, instant ack/cache, pause toggle and notices. v1.2 owner-private recovery callbacks (`rq:*`/`ro:*`) are handled immediately before queue insertion and work while paused; they are never queued. Non-owner private senders get "This is a private bot." and are never queued. |
+| `POST /telegram` | Telegram secret header | Webhook intake: owner lock, atomic `tg_seen` claim for private updates, fast path, queue insert/dedupe, instant ack/cache, pause handling and notices. Owner-private deterministic actions are fast-pathed and never queued (except structured intents and actions held while paused); legacy/fallback owner updates are queued exactly once. v1.2 owner-private recovery callbacks (`rq:*`/`ro:*`) are handled immediately before queue insertion and work while paused; they are never queued. Non-owner private senders get "This is a private bot." and are never queued. |
 | `POST /setup` | Bearer | Calls Telegram `setWebhook` to `${origin}/telegram` with the secret and allowed updates; returns Telegram's response fields with `schema_version:1` added (or `{ok:false, schema_version:1}` if Telegram returns no object body). |
 | `POST /teardown` | Bearer | Calls Telegram `deleteWebhook`; returns Telegram's response fields with `schema_version:1` added (or `{ok:false, schema_version:1}` if Telegram returns no object body). |
 | `GET /queue` | Bearer | Diagnostics only. Returns non-done items (all statuses with `?include_done=1`), ordered by `update_id`, limit 100, with `key`, `update`, `ack_message_id`, `received_at`, `status`, `attempts`, and timestamps/errors. Not used by the scheduled job. |
@@ -528,6 +544,8 @@ Auth model:
 | `POST /outbound` | Bearer | Body with `idempotency_key` (≤200 chars), `type` (`text`/`edit`), `text` (1–4096), optional `chat_id`, `parse_mode`, `reply_markup`, `reply_to_message_id`, `correlation_id`, `message_id` (required for edit), and v1.2 text-only `send_at` (ISO string). Inserts, supersedes older pending edits, attempts immediate delivery when due, returns `{schema_version, ok:true, duplicate, item}`. Media types → 400 `media_via_connector`; `send_at` on edit → 400 `send_at_not_supported`; bad date → 400 `invalid_send_at`. Auto-derives `correlation_id = u:<id>` from `u:<id>:` idempotency keys. |
 | `GET /outbound?idempotency_key=...` | Bearer | Returns `{schema_version, ok:true, item}` or 404 `not_found`; missing/too-long key → 400 `invalid_idempotency_key`. |
 | `GET /status` | Bearer | Operational summary without message text: `worker_version`; `now`; `queue` counts (`pending`, `claimed`, `dead`, `done_retained`, `oldest_pending_age_seconds`, `due_retries`, `stale_notified`, `pickup_latency_seconds {avg,max,samples}`, up to 10 `dead_items`); `pause` (`paused`, `paused_since`, `held`); `outbound` counts (`pending`, `delivered`, `dead`, `superseded`, `uncertain`, `discarded`, `due_retries`, up to 10 recent dead/uncertain `dead_items`); `actions` counts (`started`, `succeeded`, `failed`, `unknown`); `cache` (`keys`, `expired`); `wake` (`key_registered` from the stored wake key hash, `last_wake_at` from `MAX(queue.wake_at)`); `cron` (`last_run_at`, `age_seconds`, `stale` at 180 s). Queue dead items have `{key, dead_at, error, attempts}` and outbound dead items have `{idempotency_key, dead_at, error, attempts}`; the queue item's parsed error is exposed as `error` (not `last_error`), matching the implementation and plan. |
+| `GET/POST /sync/sessions` | Bearer | Fast-path session registry sync. `GET` returns `{schema_version, ok, synced, version, active_id, next_number, sessions}` (or `synced:false`). `POST` validates a non-empty array (≤500) of unique `{id: sN, number, title, created_at?, updated_at?, archived?}` and optional `active_id`/`next_number`. By default it merges safely: newer `updated_at` wins, Worker-only sessions are kept, Worker tombstones block stale resurrection, and a newer active session is preserved unless the incoming active session is newer. `replace: true` performs an explicit authoritative replace. All writes are one D1 batch. Invalid input → 400 `invalid_sessions`. |
+| `GET/POST /sync/pending` | Bearer | Fast-path chat-level pending choices sync. `GET` returns `{schema_version, ok, synced, actions}` with row status merged into each payload. `POST` accepts `{actions: {id: {...}}}` (ids 1–56 chars, ≤500 entries), normalizes `status` (default `pending`), deletes rows absent from the snapshot, never resurrects a Worker-recorded decision over a stale pending snapshot, and writes in one D1 batch. Invalid input → 400 `invalid_pending`. |
 | `POST /wake-key` | Bearer | Body `{hash}`: exactly 64 lowercase hex SHA-256 characters. Stores `settings.wake_key_hash` and `settings.wake_key_updated_at`; returns `{schema_version, ok:true}`. Invalid body → 400 `invalid_body`; invalid hash → 400 `invalid_hash`. |
 | `DELETE /wake-key` | Bearer | Clears `wake_key_hash` and `wake_key_updated_at` (revocation/rotation); returns `{schema_version, ok:true}`. |
 | `POST /wake-check` | `X-Muse-Wake-Key: <raw wake key>` only | Missing/empty header returns JSON 403 `forbidden` before schema/D1 work. Otherwise hashes the presented key and compares to the stored hash in constant time; missing stored hash or mismatch returns JSON 403 `forbidden`. On match: reaps expired leases, reads pause state (503 `pause_state_unavailable` fails closed with no wake update), then atomically marks up to 100 due pending items (not attempted to max, due `next_attempt_at`, not woken within `WAKE_RETRY_SECONDS`, honoring the paused filter) with `wake_at = now`. Returns only `{schema_version, wake:true|false}`; never message content, counts, claim, or ack. |
@@ -539,22 +557,28 @@ Outbound item JSON fields: `id`, `idempotency_key`, `correlation_id`, `type`,
 
 `/telegram` immediate response rules (owner private chat, not paused):
 
-- `/menu`, `/start`, `☰ Menu` → main menu card.
-- Screen commands and keyboard labels map to cache keys: `/today` and `📅 Today`
-  → `today`; `/tasks` and `✓ Tasks` → `tasks`; `/chats` and `💬 Chats` →
-  `chats`; `/pending` and `🔐 Approvals` → `pending`; `/status` and `● Status`
-  → `status`. A non-expired cached screen is sent immediately and its message id
-  recorded; the update is still queued for background refresh. Without a cache,
-  the normal "⏳ Got it — working on it." card is sent.
-- `menu:*` callback queries answer "Working on it…" and edit the message to a
-  non-expired cached screen or "⏳ Loading…"; the update is queued.
-- `approve:*`, `deny:*`, or any other callback query answers "Got it — working
-  on it." and never edits or replaces the message; the update is queued.
+- The fast path handles deterministic actions without queueing: `/menu`, `/start`,
+  `☰ Menu`, `menu:menu`, `/help`, `/status`, `/pending`, `/chats`, `💬 Chats`,
+  `/pause`, `/resume`, `/cancel`, all session commands and `sess:*` callbacks,
+  and chat-level `approve:*` / `deny:*` / option callbacks when synced. It
+  sends or edits Worker-rendered cards directly. Structured intents
+  (`fastpath_decision`, `fastpath_newchat` first task, `fastpath_cancel`, and
+  `fastpath_session_delete`) are queued once with the same `update_id`.
+- `/today`, `/tasks`, `📅 Today`, `✓ Tasks`, `menu:today`, and `menu:tasks` use
+  the cached-screen flow: a non-expired cached screen is sent/edited immediately
+  and its message id recorded; the update is still queued for background
+  refresh. Without a cache, the normal "⏳ Got it — working on it." card is sent
+  or `menu:*` edits to "⏳ Loading…".
+- While paused, only `/status` (and Worker-owned `/pause` / `/resume`) is
+  fast-pathed; other owner updates are queued/held with one notice per episode
+  and callback answers "Paused — queued" without editing.
 - Other messages get a typing action and the generic "⏳ Got it — working on
-  it." card.
-- All owner updates (including group messages and `my_chat_member` /
-  `message_reaction`) are queued exactly once; only private-chat updates get the
-  immediate responses. Duplicate `update_id` returns `ok` with no new message.
+  it." card. When sessions are synced, queued private message payloads include
+  `fastpath_session_id` captured at enqueue time so Muse routes each message to
+  the chat active when it was received.
+- All non-fast-path owner updates (including group messages and
+  `my_chat_member` / `message_reaction`) are queued exactly once; duplicate
+  `update_id` returns `ok` with no new message.
 
 CLI helper mapping (`connectors/custom.telegram-relay/bin/relay.py`):
 
@@ -577,6 +601,10 @@ CLI helper mapping (`connectors/custom.telegram-relay/bin/relay.py`):
 | `markdown --text TEXT` / `--file PATH [--chunk-size N]` | local render/chunk JSON, no HTTP |
 | `wake-key --hash-file PATH` | SHA-256 hex of the whitespace-stripped file text → `POST /wake-key` (raw key never sent or printed) |
 | `wake-key-clear` | `DELETE /wake-key` |
+| `sync-sessions [--replace] [--file PATH]` | Reads `sessions.json` → `POST /sync/sessions` (`replace:true` with `--replace`) |
+| `sessions [--write] [--file PATH]` | `GET /sync/sessions`; `--write` mirrors it into `sessions.json` atomically under the sessions lock |
+| `sync-pending [--file PATH]` | Reads `pending_actions.json` → `POST /sync/pending` with `{actions}` |
+| `pending [--write] [--file PATH]` | `GET /sync/pending`; `--write` mirrors `actions` atomically while preserving local `awaiting`/`notified_approval_ids` |
 | `setup`, `teardown` | `POST /setup`, `POST /teardown` |
 
 The helper sends `User-Agent: Muse-Telegram-Relay/1.2`, refuses redirects,
@@ -610,7 +638,11 @@ Retention purge details (section 6 step 9): queue `done` where
 `dead_at <= now - DEAD_RETENTION_DAYS`; outbound `delivered`/`superseded`/
 `discarded` where `updated_at <= now - RETENTION_DAYS`; outbound
 `dead`/`uncertain` where `updated_at <= now - DEAD_RETENTION_DAYS`; cache where
-`expires_at <= now`; actions where `updated_at <= now - DEAD_RETENTION_DAYS`.
+`expires_at <= now`; actions where `updated_at <= now - DEAD_RETENTION_DAYS`;
+`tg_seen` where `seen_at <= now - RETENTION_DAYS`; terminal `tg_pending` where
+`updated_at <= now - RETENTION_DAYS`; expired `tg_pending` where
+`expires_at <= now`; and `tg_session_tombstones` where
+`deleted_at <= now - RETENTION_DAYS`.
 
 ## 10. Latency budget
 
@@ -897,15 +929,19 @@ The Worker remains on the free plan: 100,000 Worker requests/day and 50
 subrequests per invocation. The maintenance test counts D1 statements (a
 `batch()` call as one) plus Telegram fetches at the capped backlog and asserts
 fewer than 50. New cron work adds one heartbeat write, one candidate select for
-outbound recovery notices, and at most 4 notice inserts (each a batched
-insert+mark), keeping the capped test below the limit. No new paid services are
-introduced; deferred options remain in `docs/ALTERNATIVES.md`.
+outbound recovery notices, at most 4 notice inserts (each a batched
+insert+mark), and batched retention deletes for the fast-path tables, keeping
+the capped test below the limit. Fast-path session and pending sync use a single
+D1 batch for all upserts/deletes so the 500-item validation cap does not grow
+the subrequest count. No new paid services are introduced; deferred options
+remain in `docs/ALTERNATIVES.md`.
 
-## 14. Telegram chat sessions
+## 14. Telegram chat sessions and no-AI fast path
 
 Telegram-side chats are switchable sessions inside the owner's private bot
-chat. They live in the Muse workspace, not in the Worker or D1: no Worker
-code, endpoint, or D1 schema changes for this feature.
+chat. The base helper keeps local files in the Muse workspace, while the Worker
+fast path mirrors session metadata and chat-level pending choices into D1 so
+deterministic actions run without waking Muse.
 
 ### 14.1 Files and helper
 
@@ -924,12 +960,12 @@ code, endpoint, or D1 schema changes for this feature.
   `{"ok":false,"error":"...","detail":"..."}`) and exits 0/1. Error codes:
   `not_found`, `ambiguous_title`, `archived`, `last_session`, `title_required`,
   `confirm_required`, `busy`, `io_error`.
-- Every command holds an OS advisory lock keyed by the workspace path (lock file
-  under the OS temp directory), so overlapping scheduled/hook workers cannot
-  lose updates or collide session numbers; lock wait timeout returns `busy`, and
-  unexpected filesystem failures return `io_error`. Delete moves the history
-  file to a temporary name before saving state, restores it if saving fails, and
-  removes the temporary file after commit.
+- Every helper command holds an OS advisory lock keyed by the workspace path
+  (lock file under the OS temp directory), so overlapping scheduled/hook
+  workers cannot lose updates or collide session numbers; lock wait timeout
+  returns `busy`, and unexpected filesystem failures return `io_error`. Delete
+  moves the history file to a temporary name before saving state, restores it
+  if saving fails, and removes the temporary file after commit.
 - Targets resolve by id (`sN`), number (digits), or case-insensitive title;
   duplicate titles return `ambiguous_title` rather than guessing.
 - Invariants: exactly one active, non-archived session always exists; the last
@@ -942,27 +978,57 @@ code, endpoint, or D1 schema changes for this feature.
   "Main" is created and a legacy `history.jsonl` is moved to
   `sessions/s1.jsonl`.
 
-### 14.2 Routing and UX
+### 14.2 Worker fast path and D1 state
 
-- The scheduled run reads `sessions.py show` and the active chat's
-  `history-path` when work exists; private-chat messages route to the active
-  chat and their incoming message/reply entries append there. Group messages
-  are not routed into sessions. Switching takes effect for later updates in
-  `update_id` order.
-- The cached `chats` screen (`/chats`, `💬 Chats`, `menu:chats`) lists Telegram
-  chats (active marked `✓`) with `sess:use:<id>` and `sess:actions:<id>`
-  buttons, plus `sess:new`, `sess:archived`, and `appchats:list`. The cache is
-  refreshed after each session change. Action, archived, and app-chat cards
-  use `menu:chats` as their Back button.
-- `sess:*` and `appchats:*` callbacks do not start with `menu:`, so the Worker
-  answers "Got it — working on it." and queues them without editing the card;
-  Muse edits the source card through the outbound queue and refreshes the
-  cache. Callback data carries ids only (max 64 bytes).
-- `pending_actions.json` may hold `"awaiting": {"kind":"session_rename",
-  "session_id":"...", "expires_at":"..."}` for button-driven rename input. The
-  next authorized text is consumed as the title and `awaiting` is cleared;
-  `/cancel`, expiry, or another callback/command clears stale state before
-  normal handling.
+- D1 tables: `tg_sessions` (id, number, title, timestamps, archived),
+  `tg_pending` (id, payload, status, expires_at, updated_at), `tg_seen`
+  (fast-path update claims), and `tg_session_tombstones` (Worker-deleted session
+  ids with `deleted_at`). They are created by `ensureSchema`.
+- Session number allocation uses an atomic settings increment, and session
+  deletion records a tombstone; private webhook updates are claimed in
+  `tg_seen` before handling so Telegram redelivery cannot duplicate mutations.
+- Sync endpoints `/sync/sessions` and `/sync/pending` are bearer-authenticated.
+  Session sync defaults to a merge-safe upsert (newer `updated_at` wins,
+  Worker-only sessions are kept, tombstones block stale resurrection, newer
+  Worker active state is preserved); `replace:true` is explicit. Pending sync
+  normalizes `status`, deletes actions absent from the snapshot, and never
+  resurrects a Worker decision over a stale pending snapshot. Both use one D1
+  batch. `relay.py sessions --write` / `pending --write` write local JSON
+  atomically; `sessions --write` also takes the sessions helper lock and honors
+  `TELEGRAM_BOT_DIR`.
+- Deterministic owner-private actions are handled in the Worker and never
+  queued: `/menu`, `/start`, `☰ Menu`, `menu:menu`, `/help`, `/status`,
+  `/pending`, `/chats`, session list/use/create/rename/archive/restore/archived/
+  delete confirmation/cancel, `/chat`, `/newchat`, `/renamechat`,
+  `/archivechat`, `/restorechat`, `/deletechat`, `/cancel`, `/pause`, `/resume`,
+  and chat-level approve/deny/option callbacks. Structured intents queued once:
+  `fastpath_decision`, `fastpath_newchat` (first task), `fastpath_cancel`
+  (Muse clears local `pending_actions.json` awaiting without a duplicate reply),
+  and `fastpath_session_delete` (Muse removes `sessions/<id>.jsonl`).
+- `/pending` renders chat-level choices from D1 (approve/deny or documented
+  `options` + `callback_format`). Muse app structured approvals remain in the
+  Muse app and are surfaced by the scheduled notice flow, not by `/pending`.
+- While paused, only `/status` and Worker-owned `/pause` / `/resume` fast-path;
+  other deterministic actions are held in the queue and handled by Muse after
+  resume using the fallback `sessions.py` / `pending_actions.json` instructions,
+  then synced back. Before sync, sessions/pending actions also fall back to
+  Muse.
+- Rename awaiting lives in D1 `settings.fp_awaiting` for Worker-handled rename;
+  navigation labels (`SCREEN_LABELS`, `☰ Menu`) and commands do not become
+  titles. Muse-side awaiting for app chats stays in `pending_actions.json`.
+- `relay.py sessions --write` mirrors D1 active/sessions into local
+  `sessions.json` before AI work. Queued private message payloads include
+  `fastpath_session_id` captured at enqueue time; Muse routes each message to
+  that session (falling back to the active session when absent/missing), so
+  fast-path switches apply to messages received after the switch even when they
+  are processed in a later batch.
+- `sess:*` and `appchats:*` callbacks do not start with `menu:`; `sess:*` are
+  fast-pathed, while `appchats:*` and any pre-sync/held fallback callbacks are
+  queued for Muse to edit their source card through outbound. Callback data
+  carries ids only (max 64 bytes).
+- `pending_actions.json` may hold `"awaiting"` for Muse-handled flows (such as
+  app-chat rename/input). `/cancel` from the fast path queues `fastpath_cancel`
+  so Muse clears that awaiting state; the Worker clears its own `fp_awaiting`.
 - Muse-app chats keep their existing `chat.*` behavior and safeguards; their
   commands use the `/app*` namespace and open from the `Muse app chats` button
   (`appchats:list`).

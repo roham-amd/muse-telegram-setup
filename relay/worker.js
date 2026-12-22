@@ -834,6 +834,7 @@ export async function ensureSchema(env) {
   await env.DB.prepare(
     "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)"
   ).run();
+  await ensureFastPathTables(env);
   const markerRows = await env.DB.prepare(
     "SELECT key, value FROM settings WHERE key IN ('db_schema_version', 'queue_dead_at_v1', 'relay_v12_ready')"
   ).all();
@@ -1210,6 +1211,18 @@ async function purgeRetention(env, nowIso, nowMs, { retentionDays, deadRetention
     env.DB.prepare(
       "DELETE FROM actions WHERE updated_at <= ?"
     ).bind(deadCutoff),
+    env.DB.prepare(
+      "DELETE FROM tg_seen WHERE seen_at <= ?"
+    ).bind(retentionCutoff),
+    env.DB.prepare(
+      "DELETE FROM tg_pending WHERE status != 'pending' AND updated_at <= ?"
+    ).bind(retentionCutoff),
+    env.DB.prepare(
+      "DELETE FROM tg_pending WHERE expires_at IS NOT NULL AND expires_at <= ?"
+    ).bind(nowIso),
+    env.DB.prepare(
+      "DELETE FROM tg_session_tombstones WHERE deleted_at <= ?"
+    ).bind(retentionCutoff),
   ]);
 }
 
@@ -1742,6 +1755,722 @@ async function handleRecoveryCallback(env, cb, chat) {
   return handleOutboundRecovery(env, cb, chat, action, rawId);
 }
 
+
+// ---- No-AI fast path: sessions / status / help / pending (owner private chat) ----
+// Deterministic actions are handled here and never queued for Muse, except
+// structured intents (decisions, first task, cancel cleanup, history deletion)
+// and deterministic actions held while paused, which are queued once.
+async function ensureFastPathTables(env) {
+  await env.DB.prepare(
+    `CREATE TABLE IF NOT EXISTS tg_sessions (
+      id TEXT PRIMARY KEY, number INTEGER NOT NULL UNIQUE, title TEXT NOT NULL,
+      created_at TEXT NOT NULL, updated_at TEXT NOT NULL, archived INTEGER NOT NULL DEFAULT 0)`
+  ).run();
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS tg_seen (update_id INTEGER PRIMARY KEY, seen_at TEXT NOT NULL)").run();
+  await env.DB.prepare(
+    `CREATE TABLE IF NOT EXISTS tg_pending (
+      id TEXT PRIMARY KEY, payload TEXT NOT NULL, status TEXT NOT NULL,
+      expires_at TEXT, updated_at TEXT NOT NULL)`
+  ).run();
+  await env.DB.prepare(
+    "CREATE TABLE IF NOT EXISTS tg_session_tombstones (id TEXT PRIMARY KEY, deleted_at TEXT NOT NULL)"
+  ).run();
+}
+function fpNow() { return new Date().toISOString(); }
+async function fpLoadSessions(env) {
+  const rows = (await env.DB.prepare("SELECT * FROM tg_sessions ORDER BY number ASC").all()).results ?? [];
+  if (!rows.length) return null;
+  const activeId = await getSetting(env, "fp_active_session");
+  const nextRaw = await getSetting(env, "fp_next_number");
+  const sessions = rows.map(r => ({ id: r.id, number: r.number, title: r.title,
+    created_at: r.created_at, updated_at: r.updated_at, archived: !!r.archived }));
+  const active = sessions.find(s => s.id === activeId && !s.archived)
+    ?? sessions.find(s => !s.archived) ?? sessions[0];
+  return { version: 1, active_id: active.id,
+    next_number: Math.max(Number(nextRaw) || 0, ...sessions.map(s => s.number + 1)), sessions };
+}
+function fpSettingStmt(env, key, value, nowIso = fpNow()) {
+  return env.DB.prepare(
+    "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at"
+  ).bind(key, String(value), nowIso);
+}
+function fpSettingMaxStmt(env, key, value, nowIso = fpNow()) {
+  return env.DB.prepare(
+    `INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)
+     ON CONFLICT(key) DO UPDATE SET
+       value = CASE WHEN CAST(value AS INTEGER) >= CAST(excluded.value AS INTEGER) THEN value ELSE excluded.value END,
+       updated_at = excluded.updated_at`
+  ).bind(key, String(value), nowIso);
+}
+async function fpSaveActiveSession(env, activeId) {
+  await fpSettingStmt(env, "fp_active_session", activeId).run();
+}
+function fpUpsertSessionStmt(env, s) {
+  return env.DB.prepare(
+    `INSERT INTO tg_sessions (id, number, title, created_at, updated_at, archived) VALUES (?,?,?,?,?,?)
+     ON CONFLICT(id) DO UPDATE SET number=excluded.number, title=excluded.title,
+       created_at=excluded.created_at, updated_at=excluded.updated_at, archived=excluded.archived`
+  ).bind(s.id, s.number, s.title, s.created_at, s.updated_at, s.archived ? 1 : 0);
+}
+async function fpUpsertSession(env, s) {
+  await fpUpsertSessionStmt(env, s).run();
+}
+async function fpAllocateSessionNumber(env, fallback) {
+  const now = fpNow();
+  const bump = async () => {
+    const res = await env.DB.prepare(
+      `UPDATE settings SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT), updated_at = ?
+       WHERE key = 'fp_next_number' RETURNING CAST(value AS INTEGER) AS next`
+    ).bind(now).all();
+    const next = res?.results?.[0]?.next;
+    return next === undefined || next === null ? null : Number(next);
+  };
+  let next = await bump();
+  if (next === null) {
+    await env.DB.prepare(
+      "INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES ('fp_next_number', ?, ?)"
+    ).bind(String(fallback), now).run();
+    next = await bump();
+  }
+  const nextNumber = next ?? fallback + 1;
+  return { number: nextNumber - 1, nextNumber };
+}
+function fpResolve(state, target) {
+  const text = String(target ?? "").trim();
+  if (!text) return { error: "not_found", detail: "a chat target is required" };
+  let s = state.sessions.find(x => x.id === text);
+  if (s) return { session: s };
+  if (/^\d+$/.test(text)) {
+    s = state.sessions.find(x => x.number === Number(text));
+    return s ? { session: s } : { error: "not_found", detail: `no chat number ${text}` };
+  }
+  const m = state.sessions.filter(x => x.title.toLowerCase() === text.toLowerCase());
+  if (!m.length) return { error: "not_found", detail: `no chat matching ${text}` };
+  if (m.length > 1) return { error: "ambiguous_title", detail: `multiple chats are named ${text}: ` +
+    m.map(x => `${x.number}. ${x.title}`).join(", ") };
+  return { session: m[0] };
+}
+function fpNextActive(state, excludeId) {
+  const c = state.sessions.filter(s => s.id !== excludeId && !s.archived);
+  if (!c.length) return null;
+  return c.sort((a, b) => (b.updated_at || "").localeCompare(a.updated_at || "") || b.number - a.number)[0];
+}
+function fpChatsCard(state) {
+  const live = state.sessions.filter(s => !s.archived);
+  const archived = state.sessions.filter(s => s.archived);
+  const lines = live.map(s => `${s.id === state.active_id ? "✓" : "•"} <b>${s.number}. ${escapeHtml(s.title)}</b>${s.id === state.active_id ? " — active" : ""}`);
+  const kb = live.map(s => [
+    { text: `${s.id === state.active_id ? "✓ " : ""}${s.number} · ${s.title}`.slice(0, 40), callback_data: `sess:use:${s.id}` },
+    { text: "⋯", callback_data: `sess:actions:${s.id}` }]);
+  kb.push([{ text: "＋ New chat", callback_data: "sess:new" },
+           { text: `🗄 Archived (${archived.length})`, callback_data: "sess:archived" }]);
+  kb.push([{ text: "▤ Muse app chats", callback_data: "appchats:list" },
+           { text: "☰ Menu", callback_data: "menu:menu" }]);
+  return { text: `<b>💬 Telegram chats</b>\n\n${lines.join("\n") || "No chats yet."}\n\nTap a chat to switch to it.`,
+    reply_markup: { inline_keyboard: kb } };
+}
+function fpArchivedCard(state) {
+  const archived = state.sessions.filter(s => s.archived);
+  const kb = [];
+  for (const s of archived) kb.push([
+    { text: `♻️ ${s.number} · ${s.title}`.slice(0, 40), callback_data: `sess:restore:${s.id}` },
+    { text: "🗑 Delete", callback_data: `sess:delete:${s.id}` }]);
+  kb.push([{ text: "← Back", callback_data: "menu:chats" }]);
+  return { text: `<b>🗄 Archived chats</b>\n\n${archived.length ? archived.map(s => `${s.number}. ${escapeHtml(s.title)}`).join("\n") : "No archived chats."}`,
+    reply_markup: { inline_keyboard: kb } };
+}
+function fpActionsCard(state, s) {
+  return { text: `<b>${s.number}. ${escapeHtml(s.title)}</b>${s.id === state.active_id ? "\n✓ Active chat" : ""}${s.archived ? "\n🗄 Archived" : ""}`,
+    reply_markup: { inline_keyboard: [
+      [{ text: "✓ Use", callback_data: `sess:use:${s.id}` }, { text: "✏️ Rename", callback_data: `sess:rename:${s.id}` }],
+      [s.archived ? { text: "♻️ Restore", callback_data: `sess:restore:${s.id}` }
+                  : { text: "🗄 Archive", callback_data: `sess:archive:${s.id}` },
+       { text: "🗑 Delete", callback_data: `sess:delete:${s.id}` }],
+      [{ text: "← Back", callback_data: "menu:chats" }]] } };
+}
+function fpHelpCard() {
+  return { text: `<b>Muse — help</b>
+
+<b>Instant (no AI):</b> /menu /start /chats /status /pending /help /pause /resume /cancel, chat switching, rename, archive, restore, delete (history cleanup queued).
+<b>Chats:</b> /newchat [title] [| first task], /chat &lt;n|title&gt;, /renamechat &lt;n&gt; | &lt;title&gt;, /archivechat, /restorechat, /deletechat, /cancel.
+<b>Muse app chats:</b> /appchats and the Muse app chats button.
+<b>Ask anything:</b> type or send a voice message, photo, or document and Muse will work on it.
+Secure approvals, payments, and credential entry still need the Muse app.`,
+    reply_markup: { inline_keyboard: [
+      [{ text: "💬 Chats", callback_data: "menu:chats" }, { text: "● Status", callback_data: "menu:status" }],
+      [{ text: "🔐 Approvals", callback_data: "menu:pending" }, { text: "☰ Menu", callback_data: "menu:menu" }]] } };
+}
+async function fpStatusCard(env) {
+  const st = await buildStatus(env);
+  const sess = await fpLoadSessions(env);
+  const active = sess?.sessions.find(s => s.id === sess.active_id);
+  const cron = st.cron.stale ? "⚠️ stale" : "✅ fresh";
+  const pickup = st.queue.pickup_latency_seconds;
+  const pickupText = pickup.samples > 0
+    ? `${pickup.avg}s avg · ${pickup.max}s max (${pickup.samples})`
+    : "no samples";
+  const wakeText = `${st.wake.key_registered ? "key set" : "no key"}${
+    st.wake.last_wake_at ? ` · last ${st.wake.last_wake_at}` : ""}`;
+  return { text: `<b>● Status</b>
+
+⚡ Relay v${escapeHtml(st.worker_version)} · cron ${cron}
+${st.pause.paused ? `⏸ Paused — ${st.pause.held} held` : "▶️ Running"}
+💬 Active chat: ${active ? `${active.number}. ${escapeHtml(active.title)}` : "not synced yet"}
+📥 Queue: ${st.queue.pending} pending · ${st.queue.claimed} claimed · ${st.queue.dead} dead · ${st.queue.due_retries} due
+⏱ Pickup: ${escapeHtml(pickupText)}
+📤 Outbound: ${st.outbound.pending} pending · ${st.outbound.dead} dead · ${st.outbound.uncertain} uncertain · ${st.outbound.discarded} discarded
+🧾 Actions: ${st.actions.started} started · ${st.actions.succeeded} succeeded · ${st.actions.failed} failed · ${st.actions.unknown} unknown
+🗂 Cache: ${st.cache.keys} keys · ${st.cache.expired} expired
+🔔 Wake: ${escapeHtml(wakeText)}`,
+    reply_markup: { inline_keyboard: [
+      [{ text: "💬 Chats", callback_data: "menu:chats" }, { text: "🔐 Approvals", callback_data: "menu:pending" }],
+      [{ text: "☰ Menu", callback_data: "menu:menu" }]] } };
+}
+async function fpLoadPending(env) {
+  const rows = (await env.DB.prepare("SELECT * FROM tg_pending ORDER BY updated_at ASC").all()).results ?? [];
+  const synced = await getSetting(env, "fp_pending_synced_at");
+  const actions = {};
+  for (const r of rows) {
+    const p = parseJsonOrNull(r.payload);
+    if (p) actions[r.id] = { ...p, status: r.status ?? p.status ?? "pending" };
+  }
+  return { synced: !!synced, actions };
+}
+function fpPendingLive(actions) {
+  const now = Date.now();
+  return Object.entries(actions).filter(([, a]) =>
+    a && (a.status ?? "pending") === "pending" && (!a.expires_at || Date.parse(a.expires_at) > now));
+}
+function fpOptionCallback(action, id, option) {
+  const fmt = typeof action.callback_format === "string" ? action.callback_format : "";
+  const m = fmt.match(/^([^<]*?)<[^>]*>(.*)$/);
+  if (!m) return null;
+  const data = m[1] + option + m[2];
+  return data.length <= 64 ? data : null;
+}
+function fpApprovalCallback(kind, id) {
+  const data = `${kind}:${id}`;
+  return data.length <= 64 ? data : null;
+}
+function fpPendingCard(actions) {
+  const live = fpPendingLive(actions);
+  if (!live.length) return { text: "<b>🔐 Approvals</b>\n\nNo choices are waiting right now.",
+    reply_markup: { inline_keyboard: [[{ text: "● Status", callback_data: "menu:status" },
+      { text: "☰ Menu", callback_data: "menu:menu" }]] } };
+  const lines = []; const kb = [];
+  live.slice(0, 10).forEach(([id, a], i) => {
+    lines.push(`<b>${i + 1}.</b> ${escapeHtml(String(a.description ?? id).slice(0, 300))}`);
+    const opts = a.options && typeof a.options === "object" ? Object.entries(a.options) : [];
+    const optionRows = [];
+    for (const [key, label] of opts.slice(0, 4)) {
+      const data = fpOptionCallback(a, id, key);
+      if (data) optionRows.push([{ text: String(label).slice(0, 50), callback_data: data }]);
+    }
+    if (optionRows.length) {
+      kb.push(...optionRows);
+    } else {
+      const approve = fpApprovalCallback("approve", id);
+      const deny = fpApprovalCallback("deny", id);
+      if (approve && deny) kb.push([
+        { text: `✅ Approve ${i + 1}`, callback_data: approve },
+        { text: `✖ Deny ${i + 1}`, callback_data: deny }]);
+    }
+  });
+  kb.push([{ text: "☰ Menu", callback_data: "menu:menu" }]);
+  return { text: `<b>🔐 Approvals — ${live.length} waiting</b>\n\n${lines.join("\n\n")}`,
+    reply_markup: { inline_keyboard: kb } };
+}
+async function fpSendCard(env, chatId, card, editMessageId = null) {
+  if (editMessageId) {
+    const r = await tg(env, "editMessageText", { chat_id: chatId, message_id: editMessageId,
+      text: card.text, parse_mode: "HTML", reply_markup: card.reply_markup });
+    if (r?.ok) return editMessageId;
+    if (typeof r?.description === "string" && /message is not modified/i.test(r.description)) return editMessageId;
+  }
+  const sent = await tg(env, "sendMessage", { chat_id: chatId, text: card.text,
+    parse_mode: "HTML", reply_markup: card.reply_markup });
+  return sent?.result?.message_id ?? null;
+}
+async function fpQueueStructured(env, update, sender, chat, extra, ackMessageId) {
+  const payload = { ...update, ...extra };
+  const cmd = extra.fastpath_decision ? "decision"
+    : extra.fastpath_newchat ? "newchat-task"
+    : extra.fastpath_session_delete ? "session-delete"
+    : extra.fastpath_cancel ? "cancel"
+    : "structured";
+  const inserted = await env.DB.prepare(
+    `INSERT OR IGNORE INTO queue (update_id, payload, ack_message_id, received_at, status, sender_id, chat_type, command)
+     VALUES (?, ?, ?, ?, 'pending', ?, ?, ?)`
+  ).bind(update.update_id, JSON.stringify(payload), ackMessageId, fpNow(),
+    sender?.id ?? null, chat?.type ?? null, cmd).run();
+  return !!inserted?.meta?.changes;
+}
+async function fpDecide(env, update, sender, chat, id, choice, via) {
+  const row = await env.DB.prepare("SELECT * FROM tg_pending WHERE id = ?").bind(id).first();
+  if (!row) return { handled: false };
+  const action = parseJsonOrNull(row.payload);
+  if (!action) return { handled: false };
+  const editId = update.callback_query?.message?.message_id ?? null;
+  const currentStatus = row.status ?? action.status ?? "pending";
+  if (currentStatus !== "pending") {
+    if (update.callback_query) await tg(env, "answerCallbackQuery",
+      { callback_query_id: update.callback_query.id, text: "Already decided." });
+    await fpSendCard(env, chat.id, { text: "That choice was already decided.",
+      reply_markup: { inline_keyboard: [[{ text: "🔐 Approvals", callback_data: "menu:pending" }]] } }, editId);
+    return { handled: true };
+  }
+  const expiresAt = action.expires_at ?? row.expires_at;
+  if (expiresAt && Date.parse(expiresAt) <= Date.now()) {
+    if (update.callback_query) await tg(env, "answerCallbackQuery",
+      { callback_query_id: update.callback_query.id, text: "That choice expired." });
+    await fpSendCard(env, chat.id, { text: "That choice has expired.",
+      reply_markup: { inline_keyboard: [[{ text: "🔐 Approvals", callback_data: "menu:pending" }]] } }, editId);
+    return { handled: true };
+  }
+  const isApprove = choice === "approve", isDeny = choice === "deny";
+  action.status = isApprove ? "approved" : isDeny ? "denied" : "decided";
+  if (!isApprove && !isDeny) {
+    action.choice = choice;
+    if (action.options?.[choice]) action.choice_label = action.options[choice];
+  }
+  action.decided_at = fpNow(); action.decided_via = via;
+  const upd = await env.DB.prepare(
+    "UPDATE tg_pending SET payload = ?, status = ?, updated_at = ? WHERE id = ? AND status = 'pending'"
+  ).bind(JSON.stringify(action), action.status, fpNow(), id).run();
+  if (!upd?.meta?.changes) {
+    if (update.callback_query) await tg(env, "answerCallbackQuery",
+      { callback_query_id: update.callback_query.id, text: "Already decided." });
+    return { handled: true }; // lost race: already decided
+  }
+  const label = action.choice_label ?? (isApprove ? "Approve" : isDeny ? "Deny" : String(choice));
+  const followUp = isDeny ? "Muse will stand down." : isApprove ? "Muse will carry it out." : "Muse will use this choice.";
+  const ackId = await fpSendCard(env, chat.id,
+    { text: `✅ Recorded: <b>${escapeHtml(String(label))}</b>\n${followUp}`,
+      reply_markup: { inline_keyboard: [[{ text: "🔐 Approvals", callback_data: "menu:pending" },
+        { text: "☰ Menu", callback_data: "menu:menu" }]] } }, editId);
+  let queued = false;
+  try {
+    queued = await fpQueueStructured(env, update, sender, chat,
+      { fastpath_decision: { id, choice, status: action.status, description: action.description ?? null } }, ackId);
+  } catch {
+    queued = false;
+  }
+  if (!queued) {
+    await env.DB.prepare(
+      "UPDATE tg_pending SET payload = ?, status = ?, updated_at = ? WHERE id = ?"
+    ).bind(row.payload, row.status ?? "pending", row.updated_at ?? fpNow(), id).run();
+    if (update.callback_query) await tg(env, "answerCallbackQuery",
+      { callback_query_id: update.callback_query.id, text: "Could not record." });
+    await fpSendCard(env, chat.id, { text: "⚠️ Could not record that choice. Please try again.",
+      reply_markup: { inline_keyboard: [[{ text: "🔐 Approvals", callback_data: "menu:pending" }]] } }, ackId);
+    return { handled: true };
+  }
+  if (update.callback_query) await tg(env, "answerCallbackQuery",
+    { callback_query_id: update.callback_query.id, text: "Recorded." });
+  return { handled: true };
+}
+// Returns true when the update was fully handled without AI queueing
+// (structured intents are queued inside where needed).
+async function handleFastPath(env, update, sender, chat, pause) {
+  if (!chat || chat.type !== "private") return false;
+  const text = update.message?.text ?? "";
+  const trimmed = text.trim();
+  const command = commandForText(text);
+  const label = trimmed.toLowerCase();
+  const cb = update.callback_query;
+  const data = cb ? String(cb.data ?? "") : "";
+  const editId = cb?.message?.message_id ?? null;
+
+  const answer = async (t) => { if (cb) await tg(env, "answerCallbackQuery", { callback_query_id: cb.id, text: t }); };
+  const sendPlain = async (t) => { await tg(env, "sendMessage", { chat_id: chat.id, text: t }); };
+  const menuCard = () => ({
+    text: "<b>Muse</b>\nYour control panel. Tap an action, or just type or send a voice message.",
+    reply_markup: MENU,
+  });
+
+  // Worker-owned pause/resume: immediate, token-free, never queued.
+  if (command === "pause") {
+    if (!pause.paused) {
+      const nowIso = fpNow();
+      await setSetting(env, "paused", "1", nowIso);
+      await setSetting(env, "paused_since", nowIso, nowIso);
+      await setSetting(env, "paused_notice_sent", "0", nowIso);
+      await sendPlain("⏸ Paused — messages will be held until /resume.");
+    } else if (!pause.noticeSent) {
+      await sendPlain("⏸ Paused — queued. Send /resume to continue.");
+      await setSetting(env, "paused_notice_sent", "1");
+    }
+    return true;
+  }
+  if (command === "resume") {
+    if (pause.paused) {
+      const nowIso = fpNow();
+      await setSetting(env, "paused", "0", nowIso);
+      await setSetting(env, "resumed_at", nowIso, nowIso);
+      await sendPlain("▶️ Resumed — working through queued messages.");
+    } else {
+      await sendPlain("▶️ Not paused.");
+    }
+    return true;
+  }
+
+  const isStatus = command === "status" || label === "● status" || data === "menu:status";
+  if (pause.paused && !isStatus) return false; // held/queued by existing pause flow
+
+  // Awaiting rename input (non-command text that is not a navigation label)
+  const isMenuLabel = label === "☰ menu";
+  if (update.message && !command && trimmed && !SCREEN_LABELS.has(label) && !isMenuLabel) {
+    const raw = await getSetting(env, "fp_awaiting");
+    const awaiting = raw ? parseJsonOrNull(raw) : null;
+    if (awaiting?.kind === "session_rename" && Date.parse(awaiting.expires_at ?? "") > Date.now()) {
+      await deleteSetting(env, "fp_awaiting");
+      const state = await fpLoadSessions(env);
+      if (!state) return false;
+      const { session, error, detail } = fpResolve(state, awaiting.session_id);
+      if (error) { await fpSendCard(env, chat.id, { text: `⚠️ ${escapeHtml(detail)}`, reply_markup: MENU }); return true; }
+      session.title = trimmed.slice(0, 200); session.updated_at = fpNow();
+      await fpUpsertSession(env, session);
+      await fpSendCard(env, chat.id, fpChatsCard(state));
+      return true;
+    }
+    if (awaiting) await deleteSetting(env, "fp_awaiting");
+  }
+  if (command === "cancel") {
+    await deleteSetting(env, "fp_awaiting");
+    const ackId = await fpSendCard(env, chat.id, { text: "Cancelled.", reply_markup: MENU });
+    await fpQueueStructured(env, update, sender, chat,
+      { fastpath_cancel: { cleared_worker_awaiting: true } }, ackId);
+    return true;
+  }
+  // Any other command/callback/navigation clears awaiting rename
+  if ((command || cb || SCREEN_LABELS.has(label) || isMenuLabel) && !data.startsWith("sess:rename:")) {
+    await deleteSetting(env, "fp_awaiting");
+  }
+
+  if (command === "menu" || command === "start" || isMenuLabel || data === "menu:menu") {
+    await answer("Menu");
+    await fpSendCard(env, chat.id, menuCard(), editId);
+    return true;
+  }
+  if (command === "help" || data === "menu:help") {
+    await answer("Help"); await fpSendCard(env, chat.id, fpHelpCard(), editId); return true;
+  }
+  if (isStatus) {
+    await answer("Status"); await fpSendCard(env, chat.id, await fpStatusCard(env), editId); return true;
+  }
+  if (command === "pending" || label === "🔐 approvals" || data === "menu:pending") {
+    const pending = await fpLoadPending(env);
+    if (!pending.synced) return false; // pre-sync: fall back to AI/cached flow
+    await answer("Approvals"); await fpSendCard(env, chat.id, fpPendingCard(pending.actions), editId);
+    return true;
+  }
+  // Approve/deny + known option callbacks
+  const approveMatch = data.match(/^(approve|deny):(.+)$/);
+  if (approveMatch) {
+    const r = await fpDecide(env, update, sender, chat, approveMatch[2], approveMatch[1], "callback_query");
+    if (r.handled) return true;
+    return false;
+  }
+  if (command === "approve" || command === "deny") {
+    const id = trimmed.split(/\s+/)[1];
+    if (id) {
+      const r = await fpDecide(env, update, sender, chat, id, command, "command");
+      if (r.handled) return true;
+    }
+    return false;
+  }
+  if (cb && !data.startsWith("menu:") && !data.startsWith("sess:") && !data.startsWith("appchats:")) {
+    const pending = await fpLoadPending(env);
+    if (pending.synced) {
+      for (const [id, action] of Object.entries(pending.actions)) {
+        if (!action?.options) continue;
+        for (const option of Object.keys(action.options)) {
+          if (fpOptionCallback(action, id, option) === data) {
+            const r = await fpDecide(env, update, sender, chat, id, option, "callback_query");
+            if (r.handled) return true;
+          }
+        }
+      }
+    }
+  }
+
+  const wantsChats = command === "chats" || label === "💬 chats" || data === "menu:chats";
+  const sessMatch = data.match(/^sess:([a-z-]+)(?::(.+))?$/);
+  const sessionCommands = ["chat", "newchat", "renamechat", "archivechat", "restorechat", "deletechat"];
+  if (!wantsChats && !sessMatch && !sessionCommands.includes(command) && data !== "menu:newchat") return false;
+
+  const state = await fpLoadSessions(env);
+  if (!state) return false; // pre-sync fallback
+  const errCard = async (detail) => {
+    await answer("⚠️");
+    await fpSendCard(env, chat.id, { text: `⚠️ ${escapeHtml(detail)}`,
+      reply_markup: { inline_keyboard: [[{ text: "💬 Chats", callback_data: "menu:chats" }]] } }, editId);
+    return true;
+  };
+  const showChats = async (note) => {
+    const card = fpChatsCard(state);
+    if (note) card.text = `${note}\n\n${card.text}`;
+    await fpSendCard(env, chat.id, card, editId);
+    return true;
+  };
+  const createSession = async (title) => {
+    const alloc = await fpAllocateSessionNumber(env, state.next_number);
+    const number = alloc.number;
+    const s = { id: `s${number}`, number, title: (title || `Chat ${number}`).slice(0, 200),
+      created_at: fpNow(), updated_at: fpNow(), archived: false };
+    state.sessions.push(s); state.next_number = alloc.nextNumber; state.active_id = s.id;
+    await fpUpsertSession(env, s); await fpSaveActiveSession(env, state.active_id);
+    return s;
+  };
+
+  if (wantsChats) { await answer("Chats"); return showChats(); }
+  if (data === "menu:newchat" || sessMatch?.[1] === "new") {
+    const s = await createSession(null); await answer("New chat");
+    return showChats(`✅ Created and switched to <b>${s.number}. ${escapeHtml(s.title)}</b>.`);
+  }
+  if (sessMatch?.[1] === "archived") {
+    await answer("Archived"); await fpSendCard(env, chat.id, fpArchivedCard(state), editId); return true;
+  }
+  if (command === "newchat") {
+    const rest = trimmed.replace(/^\/newchat(@\S+)?\s*/i, "");
+    const [titlePart, ...taskParts] = rest.split("|");
+    const title = titlePart.trim() || null;
+    const task = taskParts.join("|").trim();
+    const s = await createSession(title);
+    const ackId = await fpSendCard(env, chat.id, (() => { const c = fpChatsCard(state);
+      c.text = `✅ Created and switched to <b>${s.number}. ${escapeHtml(s.title)}</b>.${task ? "\n⏳ Working on your first task…" : ""}\n\n${c.text}`; return c; })());
+    if (task) {
+      const taskUpdate = JSON.parse(JSON.stringify(update));
+      taskUpdate.message.text = task;
+      delete taskUpdate.message.entities;
+      delete taskUpdate.message.caption_entities;
+      await fpQueueStructured(env, taskUpdate, sender, chat,
+        { fastpath_newchat: { session_id: s.id, title: s.title, first_task: true }, fastpath_session_id: s.id }, ackId);
+    }
+    return true;
+  }
+  // Resolve target for remaining actions
+  let action = null, target = null, inlineTitle = null;
+  if (sessMatch) { action = sessMatch[1]; target = sessMatch[2]; }
+  else if (command === "chat") { action = "use"; target = trimmed.replace(/^\/chat(@\S+)?\s*/i, ""); }
+  else if (command === "renamechat") {
+    action = "rename-inline";
+    const rest = trimmed.replace(/^\/renamechat(@\S+)?\s*/i, "");
+    const [t, ...restTitle] = rest.split("|");
+    target = t.trim(); inlineTitle = restTitle.join("|").trim();
+  }
+  else if (command === "archivechat") { action = "archive"; target = trimmed.replace(/^\/archivechat(@\S+)?\s*/i, ""); }
+  else if (command === "restorechat") { action = "restore"; target = trimmed.replace(/^\/restorechat(@\S+)?\s*/i, ""); }
+  else if (command === "deletechat") { action = "delete"; target = trimmed.replace(/^\/deletechat(@\S+)?\s*/i, ""); }
+  if (!action) return false;
+  const { session, error, detail } = fpResolve(state, target);
+  if (error) return errCard(detail);
+
+  if (action === "actions") {
+    await answer(session.title); await fpSendCard(env, chat.id, fpActionsCard(state, session), editId); return true;
+  }
+  if (action === "use") {
+    if (session.archived) return errCard(`Chat ${session.number} is archived; restore it first.`);
+    session.updated_at = fpNow(); state.active_id = session.id;
+    await fpUpsertSession(env, session); await fpSaveActiveSession(env, state.active_id);
+    await answer(`Switched to ${session.title}`);
+    return showChats(`✓ Now in <b>${session.number}. ${escapeHtml(session.title)}</b>.`);
+  }
+  if (action === "rename") {
+    await setSetting(env, "fp_awaiting", JSON.stringify({ kind: "session_rename",
+      session_id: session.id, expires_at: new Date(Date.now() + 600000).toISOString() }));
+    await answer("Rename");
+    await fpSendCard(env, chat.id, { text: `✏️ Send the new name for <b>${session.number}. ${escapeHtml(session.title)}</b>, or /cancel.`,
+      reply_markup: { inline_keyboard: [[{ text: "← Back", callback_data: "menu:chats" }]] } }, editId);
+    return true;
+  }
+  if (action === "rename-inline") {
+    if (!inlineTitle) return errCard("Use /renamechat <number|title> | <new title>.");
+    session.title = inlineTitle.slice(0, 200); session.updated_at = fpNow();
+    await fpUpsertSession(env, session);
+    return showChats(`✏️ Renamed to <b>${session.number}. ${escapeHtml(session.title)}</b>.`);
+  }
+  if (action === "archive") {
+    if (!session.archived) {
+      if (session.id === state.active_id) {
+        const cand = fpNextActive(state, session.id);
+        if (!cand) return errCard("The last active Telegram chat cannot be archived. Create another chat first.");
+        state.active_id = cand.id;
+      }
+      session.archived = true; session.updated_at = fpNow();
+      await fpUpsertSession(env, session); await fpSaveActiveSession(env, state.active_id);
+    }
+    await answer("Archived");
+    return showChats(`🗄 Archived <b>${session.number}. ${escapeHtml(session.title)}</b>.`);
+  }
+  if (action === "restore") {
+    if (session.archived) {
+      session.archived = false; session.updated_at = fpNow();
+      await fpUpsertSession(env, session);
+    }
+    await answer("Restored");
+    return showChats(`♻️ Restored <b>${session.number}. ${escapeHtml(session.title)}</b>.`);
+  }
+  if (action === "delete") {
+    await answer("Delete?");
+    await fpSendCard(env, chat.id, {
+      text: `🗑 Delete <b>${session.number}. ${escapeHtml(session.title)}</b>?\nIts history will be permanently deleted. This cannot be undone.`,
+      reply_markup: { inline_keyboard: [[
+        { text: "🗑 Yes, delete", callback_data: `sess:delete-confirm:${session.id}` },
+        { text: "Cancel", callback_data: `sess:delete-cancel:${session.id}` }]] } }, editId);
+    return true;
+  }
+  if (action === "delete-cancel") { await answer("Cancelled"); return showChats("Delete cancelled."); }
+  if (action === "delete-confirm") {
+    if (!session.archived && session.id === state.active_id) {
+      const cand = fpNextActive(state, session.id);
+      if (!cand) return errCard("The last active Telegram chat cannot be deleted. Create another chat first.");
+      state.active_id = cand.id;
+    }
+    const queued = await fpQueueStructured(env, update, sender, chat,
+      { fastpath_session_delete: { session_id: session.id, title: session.title } }, null);
+    if (!queued) return errCard("Could not queue history deletion; the chat was not deleted.");
+    const deletedAt = fpNow();
+    await env.DB.batch([
+      env.DB.prepare("DELETE FROM tg_sessions WHERE id = ?").bind(session.id),
+      env.DB.prepare("INSERT OR REPLACE INTO tg_session_tombstones (id, deleted_at) VALUES (?, ?)").bind(session.id, deletedAt),
+      fpSettingStmt(env, "fp_active_session", state.active_id, deletedAt),
+    ]);
+    state.sessions = state.sessions.filter(s => s.id !== session.id);
+    await answer("Deleted");
+    return showChats(`🗑 Deleted <b>${session.number}. ${escapeHtml(session.title)}</b>. History cleanup queued.`);
+  }
+  return false;
+}
+async function fpSyncSessions(env, body) {
+  const sessions = body?.sessions;
+  if (!Array.isArray(sessions) || !sessions.length || sessions.length > 500) return null;
+  const ids = new Set();
+  const numbers = new Set();
+  const now = fpNow();
+  for (const s of sessions) {
+    if (!s || typeof s !== "object" || typeof s.id !== "string" || !/^s\d+$/.test(s.id) ||
+        !Number.isInteger(s.number) || s.number < 1 || typeof s.title !== "string" ||
+        (s.created_at !== undefined && typeof s.created_at !== "string") ||
+        (s.updated_at !== undefined && typeof s.updated_at !== "string")) return null;
+    if (ids.has(s.id) || numbers.has(s.number)) return null;
+    ids.add(s.id);
+    numbers.add(s.number);
+  }
+  const incoming = sessions.map(s => ({
+    id: s.id, number: s.number, title: s.title.slice(0, 200),
+    created_at: s.created_at || now, updated_at: s.updated_at || now, archived: !!s.archived,
+  }));
+  const nonArchived = incoming.filter(s => !s.archived);
+  if (!nonArchived.length) return null;
+  const requestedActive = typeof body.active_id === "string" ? body.active_id : null;
+  if (requestedActive !== null && !incoming.some(s => s.id === requestedActive && !s.archived)) return null;
+  const replace = body.replace === true;
+
+  const existingRows = (await env.DB.prepare("SELECT * FROM tg_sessions ORDER BY number ASC").all()).results ?? [];
+  const tombRows = (await env.DB.prepare("SELECT id, deleted_at FROM tg_session_tombstones").all()).results ?? [];
+  const tombstones = new Map(tombRows.map(r => [r.id, r.deleted_at]));
+  const existing = new Map(existingRows.map(r => [r.id, {
+    id: r.id, number: r.number, title: r.title,
+    created_at: r.created_at, updated_at: r.updated_at, archived: !!r.archived,
+  }]));
+  const currentActiveId = await getSetting(env, "fp_active_session");
+  const currentNextRaw = await getSetting(env, "fp_next_number");
+  const stmts = [];
+  let merged;
+
+  if (replace) {
+    const incomingIds = new Set(incoming.map(s => s.id));
+    for (const id of existing.keys()) {
+      if (!incomingIds.has(id)) {
+        stmts.push(env.DB.prepare(
+          "INSERT OR REPLACE INTO tg_session_tombstones (id, deleted_at) VALUES (?, ?)"
+        ).bind(id, now));
+      }
+    }
+    stmts.push(env.DB.prepare("DELETE FROM tg_sessions"));
+    for (const s of incoming) {
+      stmts.push(env.DB.prepare("DELETE FROM tg_session_tombstones WHERE id = ?").bind(s.id));
+      stmts.push(fpUpsertSessionStmt(env, s));
+    }
+    merged = new Map(incoming.map(s => [s.id, s]));
+  } else {
+    merged = new Map(existing);
+    for (const s of incoming) {
+      if (tombstones.has(s.id)) continue; // Worker deleted it; only explicit replace can re-add
+      const cur = existing.get(s.id);
+      if (cur && cur.updated_at > s.updated_at) continue; // Worker mutation is newer
+      stmts.push(fpUpsertSessionStmt(env, s));
+      merged.set(s.id, s);
+    }
+  }
+
+  let activeId;
+  if (replace) {
+    activeId = requestedActive ?? nonArchived[0].id;
+  } else {
+    const currentActive = merged.get(currentActiveId);
+    const incomingActive = requestedActive ? merged.get(requestedActive) : null;
+    if (currentActive && !currentActive.archived) {
+      if (incomingActive && !incomingActive.archived &&
+          (incomingActive.id === currentActive.id || incomingActive.updated_at > currentActive.updated_at)) {
+        activeId = incomingActive.id;
+      } else {
+        activeId = currentActive.id;
+      }
+    } else if (incomingActive && !incomingActive.archived) {
+      activeId = incomingActive.id;
+    } else {
+      activeId = [...merged.values()].filter(s => !s.archived)
+        .sort((a, b) => (b.updated_at || "").localeCompare(a.updated_at || "") || b.number - a.number)[0]?.id;
+    }
+  }
+  if (!activeId) return null;
+  const incomingNext = Number.isInteger(body.next_number) ? body.next_number : 0;
+  const maxNumber = Math.max(0, ...[...merged.values()].map(s => s.number + 1));
+  const nextNumber = Math.max(Number(currentNextRaw) || 0, incomingNext, maxNumber);
+  stmts.push(fpSettingStmt(env, "fp_active_session", activeId, now));
+  stmts.push(fpSettingMaxStmt(env, "fp_next_number", String(nextNumber), now));
+  stmts.push(fpSettingStmt(env, "fp_sessions_synced_at", now, now));
+  await env.DB.batch(stmts);
+  return fpLoadSessions(env);
+}
+async function fpSyncPending(env, body) {
+  const actions = body?.actions;
+  if (!actions || typeof actions !== "object" || Array.isArray(actions)) return null;
+  const entries = Object.entries(actions);
+  if (entries.length > 500) return null;
+  const now = fpNow();
+  const incoming = new Map();
+  for (const [id, a] of entries) {
+    if (typeof id !== "string" || id.length < 1 || id.length > 56 ||
+        !a || typeof a !== "object" || Array.isArray(a)) return null;
+    if (a.status !== undefined && typeof a.status !== "string") return null;
+    if (a.expires_at !== undefined && a.expires_at !== null && typeof a.expires_at !== "string") return null;
+    incoming.set(id, { ...a, status: String(a.status ?? "pending") });
+  }
+  const existingRows = (await env.DB.prepare("SELECT id, status FROM tg_pending").all()).results ?? [];
+  const existing = new Map(existingRows.map(r => [r.id, r.status]));
+  const stmts = [];
+  for (const id of existing.keys()) {
+    if (!incoming.has(id)) stmts.push(env.DB.prepare("DELETE FROM tg_pending WHERE id = ?").bind(id));
+  }
+  for (const [id, a] of incoming) {
+    const currentStatus = existing.get(id);
+    // Never resurrect a decision recorded in the Worker.
+    if (currentStatus !== undefined && currentStatus !== "pending" && a.status === "pending") continue;
+    stmts.push(env.DB.prepare(
+      `INSERT INTO tg_pending (id, payload, status, expires_at, updated_at) VALUES (?,?,?,?,?)
+       ON CONFLICT(id) DO UPDATE SET payload=excluded.payload, status=excluded.status,
+         expires_at=excluded.expires_at, updated_at=excluded.updated_at`
+    ).bind(id, JSON.stringify(a), a.status, a.expires_at ?? null, now));
+  }
+  stmts.push(fpSettingStmt(env, "fp_pending_synced_at", now, now));
+  await env.DB.batch(stmts);
+  return fpLoadPending(env);
+}
+
+
 export default {
   async fetch(req, env, ctx) {
     const url = new URL(req.url);
@@ -1786,37 +2515,71 @@ export default {
 
       const messageText = update.message?.text ?? "";
       const command = commandForText(messageText);
-      const inserted = await env.DB.prepare(
-        `INSERT OR IGNORE INTO queue (update_id, payload, received_at, status, sender_id, chat_type, command)
-         VALUES (?, ?, ?, 'pending', ?, ?, ?)`
-      ).bind(
-        update.update_id,
-        JSON.stringify(update),
-        new Date().toISOString(),
-        sender?.id ?? null,
-        chat?.type ?? null,
-        command,
-      ).run();
-      if (!inserted?.meta?.changes) return new Response("ok");
+      let queueInserted = false;
+      if (chat?.type === "private") {
+        const queued = await env.DB.prepare("SELECT update_id FROM queue WHERE update_id = ?")
+          .bind(update.update_id).first();
+        if (queued) return new Response("ok");
+        const claimed = await env.DB.prepare(
+          "INSERT OR IGNORE INTO tg_seen (update_id, seen_at) VALUES (?, ?)"
+        ).bind(update.update_id, new Date().toISOString()).run();
+        if (!claimed?.meta?.changes) return new Response("ok");
+        let handled = false;
+        try {
+          const pauseState = await readPauseState(env);
+          handled = await handleFastPath(env, update, sender, chat, pauseState);
+        } catch (err) {
+          await env.DB.prepare("DELETE FROM tg_seen WHERE update_id = ?")
+            .bind(update.update_id).run().catch(() => {});
+          throw err;
+        }
+        if (handled) return new Response("ok");
+        let payload = update;
+        if (update.message || update.edited_message) {
+          const activeSessionId = await getSetting(env, "fp_active_session");
+          if (activeSessionId) payload = { ...update, fastpath_session_id: activeSessionId };
+        }
+        try {
+          const results = await env.DB.batch([
+            env.DB.prepare("DELETE FROM tg_seen WHERE update_id = ?").bind(update.update_id),
+            env.DB.prepare(
+              `INSERT OR IGNORE INTO queue (update_id, payload, received_at, status, sender_id, chat_type, command)
+               VALUES (?, ?, ?, 'pending', ?, ?, ?)`
+            ).bind(
+              update.update_id,
+              JSON.stringify(payload),
+              new Date().toISOString(),
+              sender?.id ?? null,
+              chat?.type ?? null,
+              command,
+            ),
+          ]);
+          queueInserted = !!(results?.[1]?.meta?.changes);
+        } catch (err) {
+          await env.DB.prepare("DELETE FROM tg_seen WHERE update_id = ?")
+            .bind(update.update_id).run().catch(() => {});
+          throw err;
+        }
+      } else {
+        const inserted = await env.DB.prepare(
+          `INSERT OR IGNORE INTO queue (update_id, payload, received_at, status, sender_id, chat_type, command)
+           VALUES (?, ?, ?, 'pending', ?, ?, ?)`
+        ).bind(
+          update.update_id,
+          JSON.stringify(update),
+          new Date().toISOString(),
+          sender?.id ?? null,
+          chat?.type ?? null,
+          command,
+        ).run();
+        queueInserted = !!inserted?.meta?.changes;
+      }
+      if (!queueInserted) return new Response("ok");
 
       let ackMessageId = null;
       if (chat && chat.type === "private") {
         const pause = await readPauseState(env);
-        const isPause = command === "pause";
-        const isResume = command === "resume";
-        const isStatus = command === "status";
-
-        if (isPause && !pause.paused) {
-          const nowIso = new Date().toISOString();
-          await setSetting(env, "paused", "1", nowIso);
-          await setSetting(env, "paused_since", nowIso, nowIso);
-          await setSetting(env, "paused_notice_sent", "0", nowIso);
-          const sent = await tg(env, "sendMessage", {
-            chat_id: chat.id,
-            text: "⏸ Paused — messages will be held until /resume.",
-          });
-          ackMessageId = sent?.result?.message_id ?? null;
-        } else if (isPause || (pause.paused && !isResume && !isStatus)) {
+        if (pause.paused) {
           // Held while paused: no normal ack/menu/cache; one notice per pause episode.
           if (update.callback_query) {
             await tg(env, "answerCallbackQuery", {
@@ -1831,15 +2594,6 @@ export default {
             });
             await setSetting(env, "paused_notice_sent", "1");
           }
-        } else if (isResume && pause.paused) {
-          const nowIso = new Date().toISOString();
-          await setSetting(env, "paused", "0", nowIso);
-          await setSetting(env, "resumed_at", nowIso, nowIso);
-          const sent = await tg(env, "sendMessage", {
-            chat_id: chat.id,
-            text: "▶️ Resumed — working through queued messages.",
-          });
-          ackMessageId = sent?.result?.message_id ?? null;
         } else if (update.callback_query) {
           const cb = update.callback_query;
           const data = String(cb.data ?? "");
@@ -1873,33 +2627,23 @@ export default {
           }
         } else if (update.message) {
           ctx.waitUntil(tg(env, "sendChatAction", { chat_id: chat.id, action: "typing" }));
-          if (command === "menu" || command === "start" || messageText.trim() === "☰ Menu") {
-            const sent = await tg(env, "sendMessage", {
+          const key = screenCacheKey(messageText);
+          const cached = key ? await lookupCache(env, key) : null;
+          if (cached) {
+            const params = {
               chat_id: chat.id,
-              text: "<b>Muse</b>\nYour control panel. Tap an action, or just type or send a voice message.",
+              text: cached.text,
               parse_mode: "HTML",
-              reply_markup: MENU,
-            });
+            };
+            if (cached.reply_markup) params.reply_markup = cached.reply_markup;
+            const sent = await tg(env, "sendMessage", params);
             ackMessageId = sent?.result?.message_id ?? null;
           } else {
-            const key = screenCacheKey(messageText);
-            const cached = key ? await lookupCache(env, key) : null;
-            if (cached) {
-              const params = {
-                chat_id: chat.id,
-                text: cached.text,
-                parse_mode: "HTML",
-              };
-              if (cached.reply_markup) params.reply_markup = cached.reply_markup;
-              const sent = await tg(env, "sendMessage", params);
-              ackMessageId = sent?.result?.message_id ?? null;
-            } else {
-              const sent = await tg(env, "sendMessage", {
-                chat_id: chat.id,
-                text: "⏳ Got it — working on it.",
-              });
-              ackMessageId = sent?.result?.message_id ?? null;
-            }
+            const sent = await tg(env, "sendMessage", {
+              chat_id: chat.id,
+              text: "⏳ Got it — working on it.",
+            });
+            ackMessageId = sent?.result?.message_id ?? null;
           }
         }
       }
@@ -2493,6 +3237,31 @@ export default {
         ok: true,
         item: outboundItemJson(row),
       });
+    }
+    if (url.pathname === "/sync/sessions" && (req.method === "GET" || req.method === "POST")) {
+      await ensureSchema(env);
+      if (req.method === "GET") {
+        const state = await fpLoadSessions(env);
+        return Response.json({ schema_version: API_SCHEMA_VERSION, ok: true,
+          synced: !!state, ...(state ?? { active_id: null, next_number: null, sessions: [] }) });
+      }
+      const parsedBody = await readJsonObjectBody(req);
+      if (!parsedBody.ok) return apiError(400, "invalid_body", "request body must be a JSON object");
+      const state = await fpSyncSessions(env, parsedBody.body);
+      if (!state) return apiError(400, "invalid_sessions", "sessions must be a non-empty array of {id:sN,number,title}");
+      return Response.json({ schema_version: API_SCHEMA_VERSION, ok: true, synced: true, ...state });
+    }
+    if (url.pathname === "/sync/pending" && (req.method === "GET" || req.method === "POST")) {
+      await ensureSchema(env);
+      if (req.method === "GET") {
+        const pending = await fpLoadPending(env);
+        return Response.json({ schema_version: API_SCHEMA_VERSION, ok: true, ...pending });
+      }
+      const parsedBody = await readJsonObjectBody(req);
+      if (!parsedBody.ok) return apiError(400, "invalid_body", "request body must be a JSON object");
+      const pending = await fpSyncPending(env, parsedBody.body);
+      if (!pending) return apiError(400, "invalid_pending", "actions must be an object of pending actions");
+      return Response.json({ schema_version: API_SCHEMA_VERSION, ok: true, ...pending });
     }
     if (req.method === "GET" && url.pathname === "/status") {
       await ensureSchema(env);

@@ -22,33 +22,31 @@ test("pause toggles on webhook, held messages get one notice, callbacks answered
   assert.deepEqual(held.map(r => r.ack_message_id), [null, null]);
 });
 
-test("paused claim SQL returns only owner /resume and /status beyond backlog limit; resume clears pause", async (t) => {
+test("paused claim SQL returns held updates after /resume; pause and resume are not queued", async (t) => {
   const h = createHarness(); t.after(() => h.close()); await h.ensureSchema();
   await h.webhook(upd(1, "/pause"));
   for (let i = 2; i <= 28; i++) await h.webhook(upd(i, "msg " + i));
   await h.webhook(upd(29, "/status"));
   await h.webhook(upd(30, "/status", 99)); // non-owner is refused/not queued
-  const claimed = await h.api("POST", "/claim", { body: { limit: 25 } });
-  assert.deepEqual(claimed.data.items.map(i => i.update_id), [29]);
-  assert.ok(claimed.data.claim_token);
-  await h.api("POST", "/ack", { body: { keys: ["u:29"], claim_token: claimed.data.claim_token } });
+  // /status is fast-pathed in the Worker while paused: card sent, nothing queued.
+  assert.equal((await h.query("SELECT update_id FROM queue WHERE update_id IN (1,29)")).length, 0);
+  assert.ok(h.telegramCalls.some(c => c.method === "sendMessage" && c.params.text.includes("Status")));
   await h.webhook(upd(31, "/resume"));
   assert.equal((await h.query("SELECT value FROM settings WHERE key='paused'"))[0].value, "0");
   assert.ok((await h.query("SELECT value AS resumed_at FROM settings WHERE key='resumed_at'"))[0].resumed_at);
+  assert.equal((await h.query("SELECT update_id FROM queue WHERE update_id=31")).length, 0);
   const resumed = await h.api("POST", "/claim", { body: { limit: 100 } });
-  assert.equal(resumed.data.items[0].update_id, 1);
-  assert.ok(resumed.data.items.some(i => i.update_id === 31));
+  assert.equal(resumed.data.items[0].update_id, 2);
+  assert.equal(resumed.data.items.length, 27);
 });
 
-test("paused claim includes owner private ● Status label and stores status command", async (t) => {
+test("paused ● Status label is fast-pathed, not queued", async (t) => {
   const h = createHarness(); t.after(() => h.close()); await h.ensureSchema();
   await h.webhook(upd(1, "/pause"));
   await h.webhook(upd(2, "hello"));
   await h.webhook(upd(3, "● Status"));
-  const row = (await h.query("SELECT command FROM queue WHERE update_id=3"))[0];
-  assert.equal(row.command, "status");
-  const claimed = await h.api("POST", "/claim", { body: { limit: 25 } });
-  assert.deepEqual(claimed.data.items.map(i => i.update_id), [3]);
+  assert.equal((await h.query("SELECT update_id FROM queue WHERE update_id=3")).length, 0);
+  assert.ok(h.telegramCalls.some(c => c.method === "sendMessage" && c.params.text.includes("Status")));
 });
 
 test("claim fails closed 503 when pause flag read fails", async (t) => {
