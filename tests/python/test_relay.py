@@ -140,6 +140,14 @@ class RelayCliTests(unittest.TestCase):
             None,
         )
 
+    def test_doctor(self):
+        self.assert_single_request(
+            ["doctor"],
+            "/doctor",
+            "GET",
+            None,
+        )
+
     def test_cache_with_ttl_and_html_text(self):
         self.assert_single_request(
             ["cache", "today", "--text", "<b>x</b>", "--ttl-seconds", "120"],

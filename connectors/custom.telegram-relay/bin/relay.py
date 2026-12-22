@@ -69,6 +69,7 @@ def main():
     fail.add_argument("--error", required=True)
     fail.add_argument("keys", nargs="+")
     sub.add_parser("status")
+    sub.add_parser("doctor")
     trace = sub.add_parser("trace")
     trace.add_argument("key")
     renew = sub.add_parser("renew")
@@ -124,6 +125,8 @@ def main():
         request("POST", "/fail", {"keys": args.keys, "claim_token": args.token, "error": error})
     elif args.command == "status":
         request("GET", "/status")
+    elif args.command == "doctor":
+        request("GET", "/doctor")
     elif args.command == "trace":
         request("GET", "/trace?key=" + urllib.parse.quote(args.key))
     elif args.command == "renew":

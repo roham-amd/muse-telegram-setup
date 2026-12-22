@@ -1222,6 +1222,112 @@ async function buildTrace(env, updateId) {
   };
 }
 
+async function buildDoctor(env, origin) {
+  const nowMs = Date.now();
+  const checkedAt = new Date(nowMs).toISOString();
+  const hasValue = (value) => typeof value === "string" && value.trim().length > 0;
+  const missingSecrets = [];
+  for (const name of ["BOT_TOKEN", "WEBHOOK_SECRET", "RELAY_API_KEY", "OWNER_ID"]) {
+    if (!hasValue(env[name])) missingSecrets.push(name);
+  }
+  const checks = [];
+  checks.push({
+    id: "secrets",
+    ok: missingSecrets.length === 0,
+    detail: missingSecrets.length === 0
+      ? "BOT_TOKEN, WEBHOOK_SECRET, RELAY_API_KEY, OWNER_ID are set"
+      : `missing: ${missingSecrets.join(", ")}`,
+  });
+  const ownerRaw = env.OWNER_ID;
+  const ownerOk = (typeof ownerRaw === "string" && /^[1-9]\d*$/.test(ownerRaw))
+    || (Number.isSafeInteger(ownerRaw) && ownerRaw > 0);
+  checks.push({
+    id: "owner_lock",
+    ok: ownerOk,
+    detail: ownerOk ? "OWNER_ID is a positive integer" : "OWNER_ID must be a positive integer",
+  });
+
+  let schemaOk = false;
+  let schemaDetail = "D1 schema could not be read";
+  let cronOk = false;
+  let cronDetail = "cron heartbeat could not be read";
+  try {
+    const markerRows = await env.DB.prepare(
+      "SELECT key, value FROM settings WHERE key IN ('db_schema_version', 'relay_v12_ready')"
+    ).all();
+    const markers = new Map((markerRows.results ?? []).map(r => [r.key, r.value]));
+    schemaOk = markers.get("db_schema_version") === String(API_SCHEMA_VERSION)
+      && markers.get("relay_v12_ready") === "1";
+    schemaDetail = `schema ${markers.get("db_schema_version") ?? "missing"}; v1.2 migration ${markers.get("relay_v12_ready") === "1" ? "ready" : "not ready"}`;
+    const lastRun = await getSetting(env, "cron_last_run_at");
+    if (!lastRun) {
+      cronOk = false;
+      cronDetail = "no cron heartbeat recorded; add the * * * * * Cron Trigger";
+    } else {
+      const lastMs = Date.parse(lastRun);
+      const ageSeconds = Number.isFinite(lastMs) ? Math.max(0, Math.floor((nowMs - lastMs) / 1000)) : null;
+      cronOk = ageSeconds !== null && ageSeconds <= CRON_STALE_AFTER_SECONDS;
+      cronDetail = cronOk
+        ? `last run ${ageSeconds}s ago (${lastRun})`
+        : `stale or invalid heartbeat: ${lastRun}`;
+    }
+  } catch {
+    // checks below keep their failure defaults
+  }
+  checks.push({ id: "schema", ok: schemaOk, detail: schemaDetail });
+  checks.push({ id: "cron", ok: cronOk, detail: cronDetail });
+
+  const hasBotToken = hasValue(env.BOT_TOKEN);
+  if (!hasBotToken) {
+    checks.push({ id: "bot_token", ok: false, detail: "skipped: BOT_TOKEN is missing" });
+    checks.push({ id: "webhook", ok: false, detail: "skipped: BOT_TOKEN is missing" });
+    checks.push({ id: "bot_commands", ok: false, detail: "skipped: BOT_TOKEN is missing" });
+  } else {
+    const me = await tg(env, "getMe", {});
+    const username = me?.result?.username;
+    const botOk = Boolean(me?.ok && typeof username === "string" && username.length > 0);
+    checks.push({
+      id: "bot_token",
+      ok: botOk,
+      detail: botOk ? `bot identity @${username}` : "Telegram getMe failed; check BOT_TOKEN",
+    });
+    const info = await tg(env, "getWebhookInfo", {});
+    const result = info?.result && typeof info.result === "object" ? info.result : null;
+    const expectedUrl = `${origin}/telegram`;
+    const actualUrl = typeof result?.url === "string" ? result.url : "";
+    const webhookOk = Boolean(info?.ok && actualUrl === expectedUrl);
+    let webhookDetail = webhookOk
+      ? `webhook matches ${expectedUrl}`
+      : `expected ${expectedUrl}, got ${actualUrl || "none"}`;
+    if (typeof result?.last_error_message === "string" && result.last_error_message.length > 0) {
+      webhookDetail += `; Telegram error: ${result.last_error_message.slice(0, 200)}`;
+    }
+    checks.push({ id: "webhook", ok: webhookOk, detail: webhookDetail });
+    const commands = await tg(env, "getMyCommands", {});
+    const commandList = Array.isArray(commands?.result) ? commands.result : [];
+    const commandsOk = Boolean(commands?.ok && commandList.length > 0);
+    checks.push({
+      id: "bot_commands",
+      ok: commandsOk,
+      detail: commandsOk
+        ? `${commandList.length} bot command(s) registered`
+        : "no bot commands registered; set them with setMyCommands/BotFather",
+    });
+  }
+
+  return {
+    schema_version: API_SCHEMA_VERSION,
+    worker_version: WORKER_VERSION,
+    ok: checks.every(check => check.ok),
+    checked_at: checkedAt,
+    checks,
+    manual_steps: [
+      "Send /menu in Telegram and tap a button to verify the live webhook, Worker, and Telegram path.",
+      "Run relay.py status to check queue, outbound, action-ledger, and cron metrics.",
+    ],
+  };
+}
+
 async function buildStatus(env) {
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
@@ -1626,6 +1732,14 @@ export default {
       await deleteSetting(env, "wake_key_hash");
       await deleteSetting(env, "wake_key_updated_at");
       return Response.json({ schema_version: API_SCHEMA_VERSION, ok: true });
+    }
+    if (req.method === "GET" && url.pathname === "/doctor") {
+      try {
+        await ensureSchema(env);
+      } catch {
+        // buildDoctor reports schema/D1 failures as checks instead of throwing.
+      }
+      return Response.json(await buildDoctor(env, url.origin));
     }
     if (req.method === "POST" && url.pathname === "/action") {
       await ensureSchema(env);
