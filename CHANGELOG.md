@@ -2,6 +2,30 @@
 
 All notable changes to Muse Telegram Setup are recorded here.
 
+## Unreleased
+
+### Added
+
+- **Telegram chat sessions** — multiple named chats inside the bot, each with its
+  own JSONL history (`sessions.json` + `sessions/<id>.jsonl` under
+  `~/workspace/telegram-bot/`), managed by the stdlib helper
+  `templates/sessions.py` (installed as `~/workspace/telegram-bot/sessions.py`).
+  The `💬 Chats` button and `/chats` list Telegram chats with tap-first `sess:*`
+  buttons for new, switch, rename, archive/restore, and delete with explicit
+  confirmation; the `chats` cache refreshes after each change. A legacy
+  `history.jsonl` is migrated into session 1 "Main". Worker/D1 are unchanged.
+
+### Changed
+
+- `/chats`, `/chat`, `/newchat`, `/renamechat`, `/archivechat`, `/restorechat`,
+  and `/deletechat` now manage Telegram sessions. Muse-app chats moved to
+  `/appchats`, `/appchat`, `/appsend`, `/appnew`, `/apprename`, `/apparchive`,
+  `/apprestore`, and `/appdelete`, plus the Chats screen's `Muse app chats`
+  button.
+- Skill, scheduled job, install prompt, README/SETUP/ARCHITECTURE docs updated
+  for sessions, per-session history, and the `awaiting` input state; bot
+  command descriptions updated.
+
 ## v1.2.0 — 2026-12-22
 
 Operations, traceability, and recovery on the same free Cloudflare Worker + D1 plan.

@@ -7,9 +7,9 @@ End state: Telegram is your main Muse controller. A Cloudflare relay receives th
 - `PROMPT_FOR_YOUR_MUSE.md` — paste this to your Muse with this zip attached. It tells your Muse exactly how to install and verify everything.
 - `connectors/custom.telegram-bot/` — Telegram Bot API connector doc, descriptor, and Python helper (media upload/download).
 - `connectors/custom.telegram-relay/` — relay queue connector doc, descriptor, and Python helper. Replace `YOUR_WORKER_HOST` in `bin/relay.py` and `CONNECTOR.md` with your Worker host after deploying.
-- `skill/telegram_bot_control/` — the Muse skill with owner-lock, UX, chat management, confirmations, claims, outbound, pause mirroring, cache, and safety rules.
+- `skill/telegram_bot_control/` — the Muse skill with owner-lock, UX, Telegram chat sessions (history routing, Chats screen, commands, callbacks, awaiting input), Muse app chats, confirmations, claims, outbound, pause mirroring, cache, and safety rules.
 - `relay/worker.js` — Cloudflare Worker source: webhook verification, owner lock, instant ack/menu, D1 queue/outbound/cache/settings, pause flag, cron maintenance, setup/teardown.
-- `templates/` — state, pending actions, bot commands, menu keyboards, the scheduled job body (one-minute default, 15-minute hook-mode backstop), and the optional wake hook script template `templates/muse-queue-wake.sh`.
+- `templates/` — state, pending actions, `sessions.py` (Telegram chat session helper), bot commands, menu keyboards, the scheduled job body (one-minute default, 15-minute hook-mode backstop), and the optional wake hook script template `templates/muse-queue-wake.sh`.
 - `docs/` — architecture, decision records (0001, 0002), alternatives, demo, and the v1.1/v1.2 design specs.
 - `tests/` — offline Worker and Python tests.
 
@@ -26,7 +26,7 @@ No secrets, tokens, chat history, or personal IDs are included. Never paste a bo
 
 Give this zip to your Muse with `PROMPT_FOR_YOUR_MUSE.md`. Your Muse will:
 
-1. Install the connector and skill files into `~/workspace/custom-connectors/` and `~/workspace/custom-skills/`.
+1. Install the connector and skill files into `~/workspace/custom-connectors/` and `~/workspace/custom-skills/`. Create `~/workspace/telegram-bot/` from `templates/state.json` and `templates/pending_actions.json`, copy `templates/sessions.py` to `~/workspace/telegram-bot/sessions.py`, and run `python3 ~/workspace/telegram-bot/sessions.py show` once to create Telegram session 1 "Main" (a legacy `history.jsonl` is moved into `sessions/s1.jsonl`).
 2. Register the Telegram credential through Muse's secure connection flow:
    - provider: `telegram-bot`
    - auth scheme: `api_key`
@@ -74,7 +74,7 @@ Your Muse will:
 4. Verify `relay.py claim` works (it should return `claim_token: null` and `items: []` on an empty queue). `relay.py queue` remains available as a read-only diagnostics view only; the scheduled job uses `claim`. Run `relay.py doctor` after the first cron tick (up to ~1 minute after saving the trigger) and confirm every check is `ok: true`; `doctor` reports missing/mismatched items without printing secret values.
 5. Call relay `/setup`, which sets the Telegram webhook using the Cloudflare secrets, then verify with Telegram `getWebhookInfo`.
 6. Switch the one-minute scheduled job to the relay claim/ack/fail flow (`templates/scheduled-job.md`), with outbound `edit`/`text` for replies and reminders. While the webhook is set, never call `getUpdates`.
-7. Seed cached Chats, Status, and Approvals screens through relay `/cache`, send you a fresh menu in Telegram, and test a tap with you.
+7. Seed cached Chats, Status, and Approvals screens through relay `/cache` (the Chats screen lists Telegram chats from `sessions.py`), send you a fresh menu in Telegram, and test a Chats tap with you, including new chat, switch, rename, archive/restore, and delete flows plus the Muse app chats button.
 8. Verify pause/resume with you: send `/pause` in the private chat (Worker confirms and holds the backlog; `/status` and `/resume` stay claimable), inspect `relay.py status` for `pause.paused`/`paused_since`/`held`, then `/resume` (Worker confirms and work resumes; held items get a stale-notice grace period).
 9. Verify outbound delivery: send one harmless test reply/update through `relay.py outbound text --idempotency-key setup:smoke:<date> --text ...`, inspect the returned outbound `item.status`/`outcome`, and check `relay.py outbound-status <key>`. Verify a card edit through `relay.py outbound edit --idempotency-key ... --message-id ... --text ...` when you have an ack card to target.
 10. Verify media with the real bot when credentials are available: follow the live upload/download steps in `connectors/custom.telegram-bot/CONNECTOR.md` (a ~49 MiB document upload and a download at or under Telegram's 20 MB `getFile` cap), confirm the bytes, and record the date and observed limits there. Offline tests already cover multipart construction and download safety; live verification is still pending real-user execution.
@@ -203,8 +203,8 @@ Setup steps:
 ## Daily use
 
 - `/menu` control panel, `/today`, `/tasks`, `/chats`, `/pending`, `/status`
-- `/newchat Title | first task`, `/chat 1`, `/sendchat 1 message`, `/renamechat 1 | New name`
-- `/archivechat 1`, `/restorechat 1`, `/deletechat 1` with confirmation; delete is irreversible
+- Telegram chats (sessions): `/newchat [Title] [| first task]`, `/chat 1`, `/renamechat 1 | New name`, `/archivechat 1`, `/restorechat 1`, `/deletechat 1` (delete asks for confirmation and is irreversible). The `💬 Chats` button lists them with buttons for new/switch/rename/archive/restore/delete and a `Muse app chats` button.
+- Muse app chats: `/appchats`, `/appchat 1`, `/appsend 1 message`, `/appnew Title`, `/apprename 1 | New name`, `/apparchive 1`, `/apprestore 1`, `/appdelete 1` (also reachable from the Chats screen's `Muse app chats` button; never archive/delete the main chat).
 - `/tgchats`, `/tgchat 1` for registered Telegram groups and channels
 - `/pause`, `/resume`, `/help`
 - `/pause` and `/resume` are handled instantly by the Worker on your private chat: while paused, other updates are queued and held without normal "Got it" cards (you get one "Paused — queued" notice per pause episode), and `/status` and `/resume` remain claimable. Muse mirrors the pause state from relay `/status`; it never flips the flag or sends a duplicate confirmation.
@@ -215,6 +215,7 @@ Setup steps:
 ## Rollback and troubleshooting
 
 - Rollback: Muse calls relay `/teardown`, which deletes the webhook. Then switch the scheduled job back to Telegram `getUpdates` polling. If you are removing the relay entirely, delete the `* * * * *` Cron Trigger in Worker -> Settings -> Triggers as well.
+- Telegram chat sessions: the helper keeps `sessions.json` and `sessions/<id>.jsonl` under `~/workspace/telegram-bot/`; on first use `sessions.py show` moves a legacy `history.jsonl` into `sessions/s1.jsonl` as session 1 "Main". `last_session` means the last non-archived chat cannot be archived or deleted—create another chat first; `ambiguous_title` means two chats share a title—use their number instead; `archived` means restore the chat before switching to it; `confirm_required` means delete was attempted without the explicit Approve button. The Worker and D1 are unchanged by Telegram sessions.
 - Hook mode rollback: `hooks.disable` or `hooks.remove` the hook from a hooks.*-capable Muse chat, run `relay.py wake-key-clear`, restore the scheduled job to every 1 minute, and optionally delete `~/workspace/telegram-bot/wake.key` and the installed hook script.
 - Telegram 404: malformed token path or token shape. Keep the credential surrogate unquoted in the helper path.
 - Telegram 401: token revoked or invalid. Generate a new BotFather token and re-enter it securely in Muse and Cloudflare.
