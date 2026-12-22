@@ -316,10 +316,12 @@ test("claim is exclusive, ordered, and lease expiry retries with backoff then de
   for (const id of [1, 2, 3]) await h.webhook(upd(id));
   const a = await h.api("POST", "/claim", { body: { limit: 2 } });
   assert.deepEqual(a.data.items.map(i => i.update_id), [1, 2]); assert.ok(a.data.claim_token);
+  const rest = await h.api("POST", "/claim", { body: {} });
+  assert.deepEqual(rest.data.items.map(i => i.update_id), [3]);
   assert.equal((await h.api("POST", "/claim", { body: {} })).data.items.length, 0);
   h.exec("UPDATE queue SET lease_expires_at='2000-01-01T00:00:00.000Z' WHERE update_id=1");
   const b = await h.api("POST", "/claim", { body: {} });
-  assert.deepEqual(b.data.items.map(i => i.update_id), [3]);
+  assert.equal(b.data.items.length, 0); // item 1 reaped into backoff; 2/3 still leased
   // claim reaped item 1 only after backoff: set next_attempt_at past, then reclaim once; expire again -> dead
   h.exec("UPDATE queue SET next_attempt_at='2000-01-01T00:00:00.000Z' WHERE update_id=1");
   const row = (await h.api("POST", "/claim", { body: {} })).data.items.find(i => i.update_id === 1);
