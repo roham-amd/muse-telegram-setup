@@ -129,12 +129,96 @@ def _split_oversized_line(line, limit):
     return chunks
 
 
+def _chunk_html_preserving_tags(html, limit):
+    chunks = []
+    buf = ""
+    open_stack = []  # list of (open_tag, close_tag, tag_name)
+
+    def closers(stack):
+        return "".join(close_tag for _, close_tag, _ in reversed(stack))
+
+    def openers(stack):
+        return "".join(open_tag for open_tag, _, _ in stack)
+
+    def flush():
+        nonlocal buf
+        if buf and buf != openers(open_stack):
+            chunk = buf + closers(open_stack)
+            if chunk.strip():
+                chunks.append(chunk)
+        buf = openers(open_stack)
+
+    def add_text(piece):
+        nonlocal buf
+        remaining = piece
+        while remaining:
+            candidate = buf + remaining
+            if len(candidate) + len(closers(open_stack)) <= limit:
+                buf = candidate
+                return
+            if buf and buf != openers(open_stack):
+                flush()
+            available = limit - len(buf) - len(closers(open_stack))
+            if available <= 0:
+                raise ValueError("chunk limit is too small for the HTML tags in use")
+            buf += remaining[:available]
+            remaining = remaining[available:]
+            if remaining:
+                flush()
+
+    for part in re.split(r"(<[^>]+>)", html):
+        if not part:
+            continue
+        if part.startswith("<") and part.endswith(">"):
+            if part.startswith("</"):
+                tag_name_match = re.match(r"^</\s*([A-Za-z0-9]+)", part)
+                tag_name = tag_name_match.group(1).lower() if tag_name_match else ""
+                match_index = None
+                for index in range(len(open_stack) - 1, -1, -1):
+                    if open_stack[index][2] == tag_name:
+                        match_index = index
+                        break
+                if match_index is None:
+                    continue
+                stack_after = open_stack[:match_index] + open_stack[match_index + 1:]
+                if len(buf) + len(part) + len(closers(stack_after)) <= limit:
+                    buf += part
+                    open_stack[:] = stack_after
+                else:
+                    flush()
+                    open_stack[:] = stack_after
+                    buf = openers(open_stack)
+                continue
+            tag_name_match = re.match(r"^<\s*([A-Za-z0-9]+)", part)
+            if not tag_name_match:
+                continue
+            tag_name = tag_name_match.group(1).lower()
+            pair = (part, f"</{tag_name}>", tag_name)
+            stack_after = open_stack + [pair]
+            if len(buf) + len(part) + len(closers(stack_after)) > limit:
+                flush()
+            if len(buf) + len(part) + len(closers(stack_after)) > limit:
+                raise ValueError("chunk limit is too small for the HTML tags in use")
+            buf += part
+            open_stack.append(pair)
+            continue
+        for atom in re.findall(r"\s*\S+\s*|\s+", part):
+            add_text(atom)
+    if buf and buf != openers(open_stack):
+        chunk = buf + closers(open_stack)
+        if chunk.strip():
+            chunks.append(chunk)
+    return chunks
+
+
 def chunk_telegram_html(html, limit=TELEGRAM_TEXT_LIMIT):
     if not isinstance(limit, int) or limit <= 0:
         raise ValueError("limit must be a positive integer")
     html = str(html)
     if len(html) <= limit:
         return [html]
+    if "<" in html:
+        return _chunk_html_preserving_tags(html, limit)
     chunks = []
     current = ""
 

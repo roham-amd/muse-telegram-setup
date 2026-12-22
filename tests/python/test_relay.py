@@ -492,6 +492,21 @@ class MarkdownFormattingTests(unittest.TestCase):
         self.assertEqual(chunks, ["alpha beta", "gamma delta"])
         self.assertTrue(all(len(chunk) <= 12 for chunk in chunks))
 
+    def test_chunking_preserves_balanced_html_tags(self):
+        html = relay.markdown_to_telegram_html(
+            "**" + "word " * 12 + "** and [link](https://example.com)"
+        )
+        chunks = relay.chunk_telegram_html(html, 40)
+        self.assertGreater(len(chunks), 1)
+        for chunk in chunks:
+            self.assertLessEqual(len(chunk), 40)
+            self.assertEqual(chunk.count("<b>"), chunk.count("</b>"), chunk)
+            self.assertEqual(chunk.count("<a "), chunk.count("</a>"), chunk)
+        import re
+        visible = "".join(re.sub(r"<[^>]+>", "", chunk) for chunk in chunks)
+        self.assertEqual(visible.count("word"), 12)
+        self.assertIn("link", visible)
+
 
 if __name__ == "__main__":
     unittest.main()
