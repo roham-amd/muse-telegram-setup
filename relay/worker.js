@@ -315,6 +315,18 @@ async function deleteSetting(env, key) {
   await env.DB.prepare("DELETE FROM settings WHERE key = ?").bind(key).run();
 }
 
+export async function readPauseState(env) {
+  const { results } = await env.DB.prepare(
+    "SELECT key, value FROM settings WHERE key IN (?, ?, ?)"
+  ).bind("paused", "paused_since", "paused_notice_sent").all();
+  const values = new Map((results ?? []).map(r => [r.key, r.value]));
+  return {
+    paused: values.get("paused") === "1",
+    pausedSince: values.get("paused_since") ?? null,
+    noticeSent: values.get("paused_notice_sent") === "1",
+  };
+}
+
 const QUEUE_COLUMN_DEFS = [
   ["status", "TEXT NOT NULL DEFAULT 'pending'"],
   ["claim_token", "TEXT"],
@@ -497,6 +509,7 @@ export default {
       await ensureSchema(env);
 
       const messageText = update.message?.text ?? "";
+      const command = normalizeCommand(messageText);
       const inserted = await env.DB.prepare(
         `INSERT OR IGNORE INTO queue (update_id, payload, received_at, status, sender_id, chat_type, command)
          VALUES (?, ?, ?, 'pending', ?, ?, ?)`
@@ -506,13 +519,52 @@ export default {
         new Date().toISOString(),
         sender?.id ?? null,
         chat?.type ?? null,
-        normalizeCommand(messageText),
+        command,
       ).run();
       if (!inserted?.meta?.changes) return new Response("ok");
 
       let ackMessageId = null;
       if (chat && chat.type === "private") {
-        if (update.callback_query) {
+        const pause = await readPauseState(env);
+        const isPause = command === "pause";
+        const isResume = command === "resume";
+        const isStatus = command === "status";
+
+        if (isPause && !pause.paused) {
+          const nowIso = new Date().toISOString();
+          await setSetting(env, "paused", "1", nowIso);
+          await setSetting(env, "paused_since", nowIso, nowIso);
+          await setSetting(env, "paused_notice_sent", "0", nowIso);
+          const sent = await tg(env, "sendMessage", {
+            chat_id: chat.id,
+            text: "⏸ Paused — messages will be held until /resume.",
+          });
+          ackMessageId = sent?.result?.message_id ?? null;
+        } else if (isPause || (pause.paused && !isResume && !isStatus)) {
+          // Held while paused: no normal ack/menu/cache; one notice per pause episode.
+          if (update.callback_query) {
+            await tg(env, "answerCallbackQuery", {
+              callback_query_id: update.callback_query.id,
+              text: "Paused — queued",
+            });
+          }
+          if (!pause.noticeSent) {
+            await tg(env, "sendMessage", {
+              chat_id: chat.id,
+              text: "⏸ Paused — queued. Send /resume to continue.",
+            });
+            await setSetting(env, "paused_notice_sent", "1");
+          }
+        } else if (isResume && pause.paused) {
+          const nowIso = new Date().toISOString();
+          await setSetting(env, "paused", "0", nowIso);
+          await setSetting(env, "resumed_at", nowIso, nowIso);
+          const sent = await tg(env, "sendMessage", {
+            chat_id: chat.id,
+            text: "▶️ Resumed — working through queued messages.",
+          });
+          ackMessageId = sent?.result?.message_id ?? null;
+        } else if (update.callback_query) {
           const cb = update.callback_query;
           const data = String(cb.data ?? "");
           if (data.startsWith("menu:")) {
@@ -545,7 +597,6 @@ export default {
           }
         } else if (update.message) {
           ctx.waitUntil(tg(env, "sendChatAction", { chat_id: chat.id, action: "typing" }));
-          const command = normalizeCommand(messageText);
           if (command === "menu" || command === "start" || messageText.trim() === "☰ Menu") {
             const sent = await tg(env, "sendMessage", {
               chat_id: chat.id,
@@ -644,14 +695,28 @@ export default {
         }
         limit = body.limit;
       }
+      let pauseState;
+      try {
+        pauseState = await readPauseState(env);
+      } catch {
+        return apiError(503, "pause_state_unavailable", "Pause state is unavailable");
+      }
       const { maxAttempts, claimLeaseSeconds } = cfg(env);
       const nowMs = Date.now();
       const nowIso = new Date(nowMs).toISOString();
       await reapExpiredQueueLeases(env, nowIso);
       const claimToken = crypto.randomUUID();
       const leaseExpiresAt = new Date(nowMs + claimLeaseSeconds * 1000).toISOString();
+      const ownerRaw = env.OWNER_ID;
+      const ownerId = typeof ownerRaw === "string" && /^-?\d+$/.test(ownerRaw) ? Number(ownerRaw) : ownerRaw;
       const rows = await claimQueueRows(env, {
         limit, nowIso, claimToken, leaseExpiresAt, maxAttempts,
+        ...(pauseState.paused
+          ? {
+              extraWhere: "AND sender_id = ? AND chat_type = 'private' AND command IN ('resume','status')",
+              extraParams: [ownerId],
+            }
+          : {}),
       });
       if (rows.length === 0) {
         return Response.json({
