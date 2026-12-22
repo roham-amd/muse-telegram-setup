@@ -71,7 +71,7 @@ sequenceDiagram
     participant U as You (Telegram)
     participant T as Telegram Bot API
     participant W as Cloudflare Worker
-    participant D as D1 (queue, outbound, cache, settings)
+    participant D as D1 (queue, outbound, actions, cache, settings)
     participant M as Muse (1-min scheduled job)
 
     U->>T: Message, command, or button tap
@@ -88,7 +88,7 @@ sequenceDiagram
     M->>W: POST /ack or /fail with claim_token
     W->>D: Fenced per-key update
     M->>W: POST /cache (refresh read-only screens)
-    Note over W,D: Worker cron (* * * * *) reaps expired leases,<br/>retries outbound, sends stale/dead card notices<br/>through outbound, and purges retained rows.
+    Note over W,D: Worker cron (* * * * *) records heartbeat, reaps leases,<br/>delivers scheduled/retry outbound, sends stale/dead and recovery notices,<br/>and purges retained rows/actions.
 ```
 
 ### Latency budget

@@ -54,7 +54,7 @@ Operations, traceability, and recovery on the same free Cloudflare Worker + D1 p
   subrequest test remains under 50.
 - Tests now cover migration, doctor, status metrics, trace/correlation, action
   ledger, scheduled outbound, Markdown rendering/chunking, renewal, recovery
-  notices/callbacks, and Python CLI shapes (63+ Node tests, 40 Python tests).
+  notices/callbacks, and Python CLI shapes (63 Node tests, 41 Python tests).
 
 ### Deferred
 
