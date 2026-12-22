@@ -2,14 +2,19 @@
 """Manage Telegram-side chat sessions for the Muse Telegram bot."""
 
 import argparse
+import contextlib
+import hashlib
 import json
 import os
 import tempfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
 STATE_NAME = "sessions.json"
 SESSIONS_DIR = "sessions"
+LOCK_TIMEOUT_SECONDS = 30.0
+LOCK_POLL_SECONDS = 0.02
 
 
 class CliError(Exception):
@@ -36,6 +41,65 @@ def state_path():
 
 def history_path(session_id):
     return base_dir() / SESSIONS_DIR / f"{session_id}.jsonl"
+
+
+def lock_path():
+    key = hashlib.sha256(str(base_dir().resolve()).encode("utf-8")).hexdigest()[:24]
+    return Path(tempfile.gettempdir()) / f"muse-telegram-sessions-{key}.lock"
+
+
+def _try_lock(handle):
+    if os.name == "nt":
+        import msvcrt
+        handle.seek(0)
+        try:
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            return True
+        except OSError:
+            return False
+    import fcntl
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+
+
+def _unlock(handle):
+    if os.name == "nt":
+        import msvcrt
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+@contextlib.contextmanager
+def state_lock(timeout=LOCK_TIMEOUT_SECONDS):
+    path = lock_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = open(path, "a+b")
+    acquired = False
+    try:
+        if os.name == "nt":
+            handle.seek(0, os.SEEK_END)
+            if handle.tell() == 0:
+                handle.write(b"\0")
+                handle.flush()
+        deadline = time.monotonic() + timeout
+        while not _try_lock(handle):
+            if time.monotonic() >= deadline:
+                raise CliError("busy", "another sessions command is holding the lock")
+            time.sleep(LOCK_POLL_SECONDS)
+        acquired = True
+        yield
+    finally:
+        try:
+            if acquired:
+                _unlock(handle)
+        finally:
+            handle.close()
 
 
 def save_state(state):
@@ -270,8 +334,26 @@ def command_delete(target, confirm):
     state["sessions"] = [
         item for item in state["sessions"] if item["id"] != session["id"]
     ]
-    save_state(state)
-    history_path(session["id"]).unlink(missing_ok=True)
+    history = history_path(session["id"])
+    trash = history.with_name(f".{session['id']}.deleted.tmp")
+    moved = False
+    if history.exists():
+        os.replace(history, trash)
+        moved = True
+    try:
+        save_state(state)
+    except BaseException:
+        if moved:
+            try:
+                os.replace(trash, history)
+            except OSError:
+                pass
+        raise
+    if moved:
+        try:
+            trash.unlink()
+        except OSError:
+            pass
     return {
         "ok": True,
         "active_id": state["active_id"],
@@ -329,31 +411,38 @@ def build_parser():
     return parser
 
 
+def dispatch(args):
+    if args.command == "show":
+        return command_show()
+    if args.command == "create":
+        return command_create(args.title)
+    if args.command == "use":
+        return command_use(args.target)
+    if args.command == "rename":
+        return command_rename(args.target, args.title)
+    if args.command == "archive":
+        return command_archive(args.target)
+    if args.command == "restore":
+        return command_restore(args.target)
+    if args.command == "delete":
+        return command_delete(args.target, args.confirm)
+    if args.command == "history-path":
+        return command_history_path(args.session)
+    if args.command == "touch":
+        return command_touch(args.session)
+    raise CliError("invalid_command", f"unknown command {args.command}")
+
+
 def main(argv=None):
     args = build_parser().parse_args(argv)
     try:
-        if args.command == "show":
-            payload = command_show()
-        elif args.command == "create":
-            payload = command_create(args.title)
-        elif args.command == "use":
-            payload = command_use(args.target)
-        elif args.command == "rename":
-            payload = command_rename(args.target, args.title)
-        elif args.command == "archive":
-            payload = command_archive(args.target)
-        elif args.command == "restore":
-            payload = command_restore(args.target)
-        elif args.command == "delete":
-            payload = command_delete(args.target, args.confirm)
-        elif args.command == "history-path":
-            payload = command_history_path(args.session)
-        elif args.command == "touch":
-            payload = command_touch(args.session)
-        else:
-            raise CliError("invalid_command", f"unknown command {args.command}")
+        with state_lock():
+            payload = dispatch(args)
     except CliError as exc:
         print(json.dumps({"ok": False, "error": exc.code, "detail": exc.detail}))
+        raise SystemExit(1)
+    except OSError as exc:
+        print(json.dumps({"ok": False, "error": "io_error", "detail": str(exc)}))
         raise SystemExit(1)
     print(json.dumps(payload, ensure_ascii=False))
 

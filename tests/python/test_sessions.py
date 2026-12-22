@@ -5,8 +5,11 @@ import importlib.util
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -189,6 +192,111 @@ class SessionsHelperTests(SessionsTestCase):
         self.assertEqual(out["deleted"]["id"], "s2")
         self.assertEqual(out["active_id"], "s1")
         self.assertFalse(self.history_path("s2").exists())
+
+    def test_delete_history_move_error_leaves_state_untouched(self):
+        self.invoke("create")
+        state_before = (self.dir / "sessions.json").read_text(encoding="utf-8")
+        real_replace = os.replace
+
+        def failing_replace(src, dst):
+            if str(src).endswith("s2.jsonl"):
+                raise PermissionError(13, "file is in use", str(src))
+            return real_replace(src, dst)
+
+        with mock.patch.object(sessions.os, "replace", side_effect=failing_replace):
+            code, payload = self.run_cli("delete", "2", "--confirm")
+        self.assertEqual(code, 1)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["error"], "io_error")
+        self.assertEqual((self.dir / "sessions.json").read_text(encoding="utf-8"), state_before)
+        self.assertTrue(self.history_path("s2").exists())
+        self.assertEqual(self.invoke("show")["active_id"], "s2")
+
+    def test_delete_save_failure_restores_history(self):
+        self.invoke("create")
+        state_before = (self.dir / "sessions.json").read_text(encoding="utf-8")
+        with mock.patch.object(sessions, "save_state", side_effect=OSError(5, "disk full")):
+            code, payload = self.run_cli("delete", "2", "--confirm")
+        self.assertEqual(code, 1)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["error"], "io_error")
+        self.assertEqual((self.dir / "sessions.json").read_text(encoding="utf-8"), state_before)
+        self.assertTrue(self.history_path("s2").exists())
+
+    def test_state_lock_blocks_other_helper_calls(self):
+        self.invoke("show")
+        started = threading.Event()
+        finished = threading.Event()
+        failures = []
+
+        def other():
+            started.set()
+            try:
+                self.invoke("create", "--title", "Second")
+            except Exception as exc:  # pragma: no cover - surfaced via assertion
+                failures.append(exc)
+            finally:
+                finished.set()
+
+        with sessions.state_lock():
+            thread = threading.Thread(target=other)
+            thread.start()
+            self.assertTrue(started.wait(timeout=5))
+            time.sleep(0.2)
+            self.assertFalse(finished.is_set())
+        thread.join(timeout=10)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(failures, [])
+        self.assertTrue(finished.is_set())
+        titles = [session["title"] for session in self.invoke("show")["sessions"]]
+        self.assertEqual(sorted(titles), ["Main", "Second"])
+
+    def test_concurrent_creates_keep_both_sessions(self):
+        self.invoke("show")
+        barrier = threading.Barrier(2)
+        results = []
+        failures = []
+        result_lock = threading.Lock()
+        env = dict(os.environ, TELEGRAM_BOT_DIR=str(self.dir))
+
+        def worker(title):
+            barrier.wait(timeout=5)
+            try:
+                proc = subprocess.run(
+                    [sys.executable, str(SESSIONS_PATH), "create", "--title", title],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=30,
+                )
+                if proc.returncode != 0:
+                    raise AssertionError(proc.stdout or proc.stderr)
+                payload = json.loads(proc.stdout)
+                with result_lock:
+                    results.append(payload)
+            except Exception as exc:
+                with result_lock:
+                    failures.append(exc)
+
+        threads = [
+            threading.Thread(target=worker, args=(title,))
+            for title in ("Alpha", "Beta")
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=35)
+        self.assertEqual(failures, [])
+        self.assertEqual(len(results), 2)
+        state = self.invoke("show")
+        self.assertEqual(
+            sorted(session["title"] for session in state["sessions"]),
+            ["Alpha", "Beta", "Main"],
+        )
+        self.assertEqual(len({session["id"] for session in state["sessions"]}), 3)
+        self.assertEqual(state["next_number"], 4)
+        for session in state["sessions"]:
+            self.assertTrue(Path(session["history_path"]).exists())
 
 
 if __name__ == "__main__":

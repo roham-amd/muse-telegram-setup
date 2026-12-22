@@ -923,7 +923,13 @@ code, endpoint, or D1 schema changes for this feature.
   prints a JSON envelope (`{"ok":true,...}` or
   `{"ok":false,"error":"...","detail":"..."}`) and exits 0/1. Error codes:
   `not_found`, `ambiguous_title`, `archived`, `last_session`, `title_required`,
-  `confirm_required`.
+  `confirm_required`, `busy`, `io_error`.
+- Every command holds an OS advisory lock keyed by the workspace path (lock file
+  under the OS temp directory), so overlapping scheduled/hook workers cannot
+  lose updates or collide session numbers; lock wait timeout returns `busy`, and
+  unexpected filesystem failures return `io_error`. Delete moves the history
+  file to a temporary name before saving state, restores it if saving fails, and
+  removes the temporary file after commit.
 - Targets resolve by id (`sN`), number (digits), or case-insensitive title;
   duplicate titles return `ambiguous_title` rather than guessing.
 - Invariants: exactly one active, non-archived session always exists; the last
