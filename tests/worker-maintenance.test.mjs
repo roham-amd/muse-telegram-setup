@@ -75,3 +75,68 @@ test("due outbound retry hits the attempt cap and dead-letters", async (t) => {
   const dead = (await h.query("SELECT status, attempts, dead_at FROM outbound WHERE idempotency_key='cap'"))[0];
   assert.equal(dead.status, "dead"); assert.equal(dead.attempts, 2); assert.ok(dead.dead_at);
 });
+
+test("maintenance stays within the 50-subrequest budget at capped backlog", async (t) => {
+  const h = createHarness(); t.after(() => h.close()); await h.ensureSchema();
+
+  const payload = JSON.stringify({ message: { chat: { id: 42, type: "private" }, from: { id: 42 } } });
+  const insertQueue = (id, ack, status = "pending", received = "2026-01-01T00:00:00.000Z") => h.exec(
+    "INSERT INTO queue (update_id,payload,ack_message_id,received_at,status) VALUES (?,?,?,?,?)",
+    id, payload, ack, received, status);
+
+  // 20 stale candidates: first 2 deferred by pending API edits, next 2 enqueued (cap = 4).
+  for (let i = 1; i <= 20; i++) insertQueue(i, 2000 + i);
+  for (let i = 1; i <= 2; i++) {
+    h.exec(
+      "INSERT INTO outbound (id,idempotency_key,type,chat_id,message_id,text,status,origin,supersede_key,created_at,updated_at,next_attempt_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+      `api-stale-${i}`, `api-stale-${i}`, "edit", "42", 2000 + i, "result", "pending", "api",
+      `card:42:${2000 + i}`, "2026-01-01T00:00:00.000Z", "2026-01-01T00:00:00.000Z", "2999-01-01T00:00:00.000Z");
+  }
+
+  // 20 dead candidates (cap = 4).
+  for (let i = 1; i <= 20; i++) insertQueue(100 + i, 1000 + i, "dead");
+
+  // 20 due outbound deliveries (cap = 4).
+  for (let i = 1; i <= 20; i++) {
+    const ts = new Date(Date.UTC(2026, 0, 2, 0, 0, i)).toISOString();
+    h.exec(
+      "INSERT INTO outbound (id,idempotency_key,type,chat_id,text,status,origin,attempts,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+      `due-${i}`, `due-${i}`, "text", "42", "x", "pending", "api", 0, ts, ts);
+  }
+
+  // Expired leases force both reap batches to execute too.
+  insertQueue(500, null, "claimed", "2026-01-01T00:00:00.000Z");
+  h.exec("UPDATE queue SET claim_token='old', lease_expires_at='2000-01-01T00:00:00.000Z', attempts=1 WHERE update_id=500");
+  h.exec("INSERT INTO outbound (id,idempotency_key,type,chat_id,text,status,origin,created_at,updated_at,claim_token,lease_expires_at) VALUES ('lease-text','lease-text','text','42','x','pending','api','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z','tok1','2000-01-01T00:00:00.000Z')");
+  h.exec("INSERT INTO outbound (id,idempotency_key,type,chat_id,message_id,text,status,origin,supersede_key,created_at,updated_at,claim_token,lease_expires_at,attempts) VALUES ('lease-edit','lease-edit','edit','42',900,'x','pending','api','card:42:900','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z','tok2','2000-01-01T00:00:00.000Z',0)");
+
+  // Count executed D1 statements (one batch() call counts as one subrequest) plus Telegram fetches.
+  let dbCalls = 0;
+  const proto = Object.getPrototypeOf(h.env.DB.prepare("SELECT 1"));
+  for (const method of ["first", "all", "run"]) {
+    const original = proto[method];
+    proto[method] = async function (...args) {
+      dbCalls++;
+      return original.apply(this, args);
+    };
+  }
+  const originalBatch = h.env.DB.batch.bind(h.env.DB);
+  h.env.DB.batch = async (statements) => {
+    dbCalls++;
+    return originalBatch(statements);
+  };
+  const tgBefore = h.telegramCalls.length;
+
+  await h.scheduled();
+  const totalSubrequests = dbCalls + (h.telegramCalls.length - tgBefore);
+
+  assert.ok(totalSubrequests < 50, `expected < 50 subrequests, got ${totalSubrequests}`);
+  assert.equal((await h.query("SELECT COUNT(*) n FROM outbound WHERE idempotency_key LIKE 'due-%' AND status='delivered'"))[0].n, 4);
+  assert.equal((await h.query("SELECT COUNT(*) n FROM outbound WHERE idempotency_key LIKE 'sweep:stale:%'"))[0].n, 2);
+  assert.equal((await h.query("SELECT COUNT(*) n FROM queue WHERE update_id BETWEEN 1 AND 2 AND stale_notified_at IS NOT NULL"))[0].n, 0);
+  assert.equal((await h.query("SELECT COUNT(*) n FROM queue WHERE update_id BETWEEN 3 AND 4 AND stale_notified_at IS NOT NULL"))[0].n, 2);
+  assert.equal((await h.query("SELECT COUNT(*) n FROM queue WHERE update_id > 4 AND update_id < 100 AND stale_notified_at IS NOT NULL"))[0].n, 0);
+  assert.equal((await h.query("SELECT COUNT(*) n FROM outbound WHERE idempotency_key LIKE 'sweep:dead:%'"))[0].n, 4);
+  assert.equal((await h.query("SELECT COUNT(*) n FROM queue WHERE update_id BETWEEN 101 AND 104 AND dead_notified_at IS NOT NULL"))[0].n, 4);
+  assert.equal((await h.query("SELECT COUNT(*) n FROM queue WHERE update_id > 104 AND update_id < 500 AND dead_notified_at IS NOT NULL"))[0].n, 0);
+});

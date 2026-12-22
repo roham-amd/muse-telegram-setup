@@ -817,8 +817,8 @@ export async function ensureSchema(env) {
 
 const SWEEPER_STALE_TEXT = "⏳ Still working on this — Muse hasn't finished yet. I'll update this card when it does.";
 const SWEEPER_DEAD_TEXT = "⚠️ I couldn't complete this request. Check /status or try again.";
-const MAINTENANCE_DELIVERY_LIMIT = 20;
-const MAINTENANCE_CANDIDATE_LIMIT = 20;
+const MAINTENANCE_DELIVERY_LIMIT = 4;
+const MAINTENANCE_CANDIDATE_LIMIT = 4;
 const OUTBOUND_LEASE_REAP_LIMIT = 50;
 
 function sweeperChatId(env, payloadRaw) {
@@ -899,14 +899,6 @@ async function deliverDueOutbound(env, nowIso, limit = MAINTENANCE_DELIVERY_LIMI
 
 export async function enqueueSweeperEdit(env, { idempotencyKey, chatId, messageId, text, nowIso }) {
   const supersedeKey = `card:${chatId}:${messageId}`;
-  const apiRows = await env.DB.prepare(
-    `SELECT status FROM outbound
-     WHERE supersede_key = ? AND origin = 'api' AND status IN ('pending', 'delivered')`
-  ).bind(supersedeKey).all();
-  const statuses = new Set((apiRows.results ?? []).map(r => r.status));
-  if (statuses.has("delivered")) return "skipped";
-  if (statuses.has("pending")) return "deferred";
-
   const id = crypto.randomUUID();
   const insert = env.DB.prepare(
     `INSERT OR IGNORE INTO outbound (
@@ -925,20 +917,20 @@ export async function enqueueSweeperEdit(env, { idempotencyKey, chatId, messageI
      WHERE supersede_key = ? AND origin = 'sweeper' AND status = 'pending' AND id != ?
        AND EXISTS (SELECT 1 FROM outbound WHERE id = ?)`
   ).bind(nowIso, supersedeKey, id, id);
+  // One batch call is the common path: conditional insert + supersede in a transaction.
   const results = await env.DB.batch([insert, supersede]);
   if ((results?.[0]?.meta?.changes ?? 0) > 0) return "enqueued";
 
-  const existing = await env.DB.prepare(
-    "SELECT status FROM outbound WHERE idempotency_key = ?"
-  ).bind(idempotencyKey).first();
-  if (existing) return "skipped";
-  const recheck = await env.DB.prepare(
-    `SELECT status FROM outbound
-     WHERE supersede_key = ? AND origin = 'api' AND status IN ('pending', 'delivered')`
-  ).bind(supersedeKey).all();
-  const recheckStatuses = new Set((recheck.results ?? []).map(r => r.status));
-  if (recheckStatuses.has("delivered")) return "skipped";
-  if (recheckStatuses.has("pending")) return "deferred";
+  // Only when the insert was ignored/blocked do we classify the reason in one query.
+  const fallback = await env.DB.prepare(
+    `SELECT
+       EXISTS(SELECT 1 FROM outbound WHERE idempotency_key = ?) AS has_key,
+       EXISTS(SELECT 1 FROM outbound WHERE supersede_key = ? AND origin = 'api' AND status = 'delivered') AS has_delivered,
+       EXISTS(SELECT 1 FROM outbound WHERE supersede_key = ? AND origin = 'api' AND status = 'pending') AS has_pending`
+  ).bind(idempotencyKey, supersedeKey, supersedeKey).first();
+  if (fallback?.has_key) return "skipped";
+  if (fallback?.has_delivered) return "skipped";
+  if (fallback?.has_pending) return "deferred";
   return "skipped";
 }
 
