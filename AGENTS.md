@@ -50,7 +50,7 @@ Do not load `docs/ARCHITECTURE.md` unless the task needs the full contract. Pref
 ## Deployment notes
 
 - `cloudflare.config.ts` defaults the Worker name to `roham-muse-relay` and the D1 database to `roham-muse-queue` (the live resources). Override with `RELAY_WORKER_NAME` / `RELAY_D1_NAME` if needed. Never rename defaults casually; a different name creates new resources instead of updating the live Worker.
-- `OWNER_ID` is required in the environment for every `cf build` / `cf deploy`; the config fails fast when it is missing so a deploy cannot silently drop the owner-lock binding. Set it in the shell (PowerShell: `$env:OWNER_ID = "<numeric Telegram user ID>"`), never in git or chat.
+- `OWNER_ID` is required for every `cf build` / `cf deploy`; the config fails fast when it is missing so a deploy cannot silently drop the owner-lock binding. Set it in the shell (PowerShell: `$env:OWNER_ID = "<numeric Telegram user ID>"`), or place `OWNER_ID=<numeric id>` in the gitignored repo-root `.env` (loaded by `cloudflare.config.ts`; shell env takes precedence). Never commit or paste it.
 - Secrets live in Cloudflare. A brand-new Worker needs `npx cf deploy --secrets-file .dev.vars`; later deploys preserve stored secrets.
 - Dashboard users paste `relay/worker.bundle.js`. After editing Worker modules, regenerate the bundle before a paste deploy.
 
@@ -66,6 +66,6 @@ npx cf deploy --dry-run
 npx cf deploy
 ```
 
-`cf build` / `cf deploy` / `cf workers types` need `OWNER_ID` set in the environment.
+`cf build` / `cf deploy` / `cf workers types` need `OWNER_ID` (shell environment or gitignored `.env`).
 
 Never commit secrets, `OWNER_ID`, bot tokens, or claim tokens.

@@ -48,10 +48,10 @@ Free Cloudflare plan is enough. Prefer the Cloudflare CLI (`cf`) when Node.js 22
 
 1. Install Node.js 22.19 or newer, then from the repository root run `npm install`. The project is configured with `cloudflare.config.ts` and the Wrangler bundler in `wrangler.config.ts`. Worker and D1 names default to `roham-muse-relay` and `roham-muse-queue`; override with `RELAY_WORKER_NAME` and `RELAY_D1_NAME` if needed.
 2. Sign in: `npx cf auth login`.
-3. Set the owner id in the environment only, never in git or chat. It is required for every `cf build` / `cf deploy` (the config fails fast if it is missing). Example for PowerShell: `$env:OWNER_ID = "<your numeric Telegram user ID>"`.
+3. Set the owner id only outside git or chat. It is required for every `cf` command that loads the project config (`cf build`, `cf deploy`, `cf workers types`); the config fails fast if it is missing. Either set it in the environment (PowerShell: `$env:OWNER_ID = "<your numeric Telegram user ID>"`) or put `OWNER_ID=<your numeric Telegram user ID>` in a gitignored `.env` file at the repository root (process environment values take precedence).
 4. Copy `.dev.vars.example` to gitignored `.dev.vars`. Fill `BOT_TOKEN`, `WEBHOOK_SECRET`, and `RELAY_API_KEY` locally. Never commit `.dev.vars` and never paste those values into chat.
 5. First deploy of a new Worker: `npx cf deploy --secrets-file .dev.vars`. Cloudflare cannot attach secrets to a Worker that does not exist yet, so the first upload must include the secrets file. This creates Worker `roham-muse-relay`, binds D1 `DB` to database `roham-muse-queue` (creating the database if needed), stores the three secrets, sets `OWNER_ID`, and sets the Cron Trigger `* * * * *`.
-6. Later deploys: `npx cf deploy` with `OWNER_ID` still set in the environment. Secrets already stored in Cloudflare are preserved and `OWNER_ID` stays declared. Rotate a secret on an existing Worker with `npx cf workers secrets update BOT_TOKEN --worker roham-muse-relay --type secret_text` (repeat for `WEBHOOK_SECRET` and `RELAY_API_KEY`).
+6. Later deploys: `npx cf deploy` with `OWNER_ID` still available (environment or `.env`). Secrets already stored in Cloudflare are preserved and `OWNER_ID` stays declared. Rotate a secret on an existing Worker with `npx cf workers secrets update BOT_TOKEN --worker roham-muse-relay --type secret_text` (repeat for `WEBHOOK_SECRET` and `RELAY_API_KEY`).
 7. Copy the Worker URL, like `https://roham-muse-relay.<your-subdomain>.workers.dev`, and send only that URL to your Muse.
 
 ### Dashboard paste deploy

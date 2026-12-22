@@ -43,7 +43,7 @@ For security issues, follow [`SECURITY.md`](SECURITY.md) instead of opening a pu
    python -c "import json, pathlib; [json.loads(p.read_text(encoding='utf-8')) for p in pathlib.Path('templates').glob('*.json')]"
    python -c "import yaml, pathlib; [yaml.safe_load(p.read_text(encoding='utf-8')) for p in pathlib.Path('.').rglob('*.yaml')]"
    ```
-   On PowerShell set `$env:OWNER_ID = "123456789"` before the `cf` commands instead of the inline prefix.
+   On PowerShell set `$env:OWNER_ID = "123456789"` before the `cf` commands instead of the inline prefix, or put `OWNER_ID=123456789` in a local gitignored `.env` (never the real owner id in a committed file).
 4. Update docs when behavior or setup steps change.
 5. Open a pull request using the template and describe what you changed and how you tested it.
 
