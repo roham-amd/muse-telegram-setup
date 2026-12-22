@@ -47,12 +47,15 @@ Success looks like:
 5. Fix the known repo bugs: approve/deny callback handling, cached screens
    for typed commands, handled-ID dedupe instead of skipping every lower ID,
    single-query acknowledge, and dedupe-before-ack webhook insertion.
-6. Test/fix Telegram connector upload/download (including a near-50 MB
+6. Make pause/resume reliable under claims: Worker-owned pause flag toggled on
+   the owner's `/pause` and `/resume` webhooks, pause-filtered claim SQL, held
+   backlog with one notice per pause episode, and sweeper grace after resume.
+7. Test/fix Telegram connector upload/download (including a near-50 MB
    upload case) and record verified results.
-7. Ship behavioral tests in CI and the documentation set:
+8. Ship behavioral tests in CI and the documentation set:
    `docs/ARCHITECTURE.md`, a decision record, `docs/ALTERNATIVES.md`,
    and updates to README/SETUP/PROMPT/SECURITY/connector docs/skill/templates.
-8. Conditional Phase 2: wake-key registration, `/wake-check`, a hook script
+9. Conditional Phase 2: wake-key registration, `/wake-check`, a hook script
    template, and a 15-minute backstop schedule, gated on the Phase 0 spike.
 
 ## 3. Non-goals and anti-goals
@@ -126,6 +129,16 @@ Success looks like:
 - Deferred (P2). Record in `docs/ALTERNATIVES.md` as a future transport
   behind the same event schema for users who refuse Cloudflare. Not built.
 
+### 5.6 Pause/resume under claims
+- **Chosen: Worker-owned pause flag (option A).** While paused, `/claim`
+  returns only owner private-chat `/resume` and `/status` commands; the rest
+  of the backlog stays pending untouched. The Worker itself toggles the flag
+  when the owner's `/pause` or `/resume` arrives (instant even if Muse is
+  down) and still queues those commands so Muse records/confirms them.
+- Rejected: option B (claim/release churn; `/resume` can be buried behind a
+  backlog larger than the claim limit); option C (changing the promised pause
+  behavior).
+
 ## 6. Data model and migration
 
 All timestamps are ISO 8601 UTC strings. `schema_version` in API responses is
@@ -143,7 +156,8 @@ CREATE TABLE IF NOT EXISTS settings (
 ```
 
 Keys: `db_schema_version` (`"1"`), `wake_key_hash` (64 lowercase hex SHA-256,
-Phase 2 only), `wake_key_updated_at`.
+Phase 2 only), `wake_key_updated_at`, `paused` (`"1"`/`"0"`), `paused_since`,
+`paused_notice_sent` (`"1"`/`"0"`), `resumed_at`.
 
 ### 6.2 `queue` (existing table, extended)
 
@@ -165,6 +179,10 @@ New columns:
 - `dead_notified_at TEXT` — when the failure card update was attempted.
 - `wake_at TEXT` — last time `/wake-check` returned yes because of this row
   (Phase 2).
+- Parsed webhook metadata for pause filtering: `sender_id INTEGER`,
+  `chat_type TEXT`, `command TEXT` (normalized lowercase command such as
+  `resume`, `status`, `pause`, or null). Populated at insert time from the
+  raw update so the paused claim filter runs in SQL, not after claiming.
 
 Indexes:
 
@@ -194,7 +212,10 @@ CREATE TABLE IF NOT EXISTS outbound (
   size INTEGER,
   mime TEXT,
   caption TEXT,
-  status TEXT NOT NULL DEFAULT 'pending',  -- pending | delivered | dead
+  status TEXT NOT NULL DEFAULT 'pending',  -- pending | delivered | dead | superseded | uncertain
+  outcome TEXT,                    -- e.g. delivered | already_applied (when delivered)
+  origin TEXT NOT NULL DEFAULT 'api',      -- api | sweeper
+  supersede_key TEXT,              -- per-card edit ordering key (edits: card:<chat_id>:<message_id>)
   attempts INTEGER NOT NULL DEFAULT 0,
   next_attempt_at TEXT,
   claim_token TEXT,
@@ -209,11 +230,17 @@ CREATE TABLE IF NOT EXISTS outbound (
 );
 CREATE INDEX IF NOT EXISTS idx_outbound_due
   ON outbound(status, next_attempt_at);
+CREATE INDEX IF NOT EXISTS idx_outbound_supersede
+  ON outbound(supersede_key, status);
 ```
 
 In v1.1 `/outbound` accepts only `text` and `edit`; media types return `400`
 with error code `media_via_connector`. Media metadata columns exist now so
-R2 delivery later needs no schema migration.
+R2 delivery later needs no schema migration. Every outbound edit gets
+`supersede_key = card:<chat_id>:<message_id>` automatically (callers may not
+override it). Creating a new item with a `supersede_key` marks older `pending`
+items with the same key `superseded` in the same D1 batch/transaction. See
+section 7.10 and section 8 for the sweeper race rules.
 
 ### 6.4 `cache` (existing table, extended)
 
@@ -233,7 +260,9 @@ expired cache rows.
 4. If `queue`/`cache` pre-exist, read `PRAGMA table_info(...)` and
    `ALTER TABLE ... ADD COLUMN` only missing columns. Existing queue rows keep
    their data, default to `status='pending'`, `attempts=0`; existing cache rows
-   have no expiry.
+   have no expiry. Backfill `sender_id`, `chat_type`, `command` from `payload`
+   where SQLite JSON extraction is available; un-backfilled legacy rows simply
+   do not match the paused control-command filter (they stay held while paused).
 5. Create indexes; upsert `settings.db_schema_version = "1"`.
 
 Must be safe when two requests race a migration (tolerate duplicate-column
@@ -249,9 +278,12 @@ and an already-deployed database with queued rows.
   `lease_expires_at = now + CLAIM_LEASE_SECONDS`).
 - `/ack` with matching token → `done` (`acked_at`, token retained;
   `lease_expires_at` cleared).
-- `/fail` with matching token, or lease expiry: if `attempts >= MAX_ATTEMPTS`
-  → `dead` (`dead_at`, `last_error`); else → `pending` with
-  `next_attempt_at = now + backoff(attempts)` and `last_error`.
+- `/fail` with matching token, or lease expiry: immediately `dead` only for
+  allowlisted permanent error codes (`invalid_payload`, `chat_not_found`,
+  `bot_blocked`) or when `attempts >= MAX_ATTEMPTS`; otherwise → `pending`
+  with `next_attempt_at = now + retry_after` (when the error carries a valid
+  `retry_after`) or `now + backoff(attempts)` (with jitter), and
+  `last_error`.
 - `done` and `dead` are terminal; rows are purged by retention.
 
 Defaults (Worker vars, optional with these defaults):
@@ -264,7 +296,9 @@ Defaults (Worker vars, optional with these defaults):
 - `OUTBOUND_MAX_ATTEMPTS = 5`.
 - `WAKE_RETRY_SECONDS = 600`.
 
-Backoff: `min(3600, 30 * 2^(attempts-1))` seconds (30 s, 60 s, 120 s, …).
+Backoff: base `min(3600, 30 * 2^(attempts-1))` seconds (30 s, 60 s, 120 s, …)
+with jitter (e.g. a random 0.5–1.5× multiplier) for retryable failures. A
+429/rate-limit error carrying `retry_after` waits that many seconds instead.
 
 Structured error format (stored in `last_error` / `error`):
 
@@ -293,15 +327,18 @@ Order of operations:
 2. Owner check using existing `senderOf`/`chatOf`; non-owners never enter the
    queue. Private non-owner refusal "This is a private bot." remains.
 3. `ensureSchema`; insert-first dedupe:
-   `INSERT OR IGNORE INTO queue (update_id, payload, received_at, status) VALUES (?,?,?, 'pending')`.
-   If not inserted (already handled/duplicate), return `ok` without sending any
-   acknowledgement. This prevents duplicate ack cards on Telegram redelivery.
+   `INSERT OR IGNORE INTO queue (update_id, payload, received_at, status, sender_id, chat_type, command) VALUES (?,?,?,'pending',?,?,?)`.
+   `sender_id`/`chat_type` come from `senderOf`/`chatOf`; `command` is the
+   normalized command (trim, lowercase, strip `@BotName` suffix) for
+   messages, else null. If not inserted (already handled/duplicate), return
+   `ok` without sending any acknowledgement. This prevents duplicate ack
+   cards on Telegram redelivery.
 4. For the owner's private-chat updates, compute the immediate response and
    set `ack_message_id` on the row when a new message is sent. If sending the
    ack fails, the row still exists so Muse can respond with a new message later.
 5. Return `ok`.
 
-Immediate response rules (private chat):
+Immediate response rules (private chat, **not paused**; see 7.11 while paused):
 - Normalize text: trim; for `/command@BotName`, strip the `@BotName` suffix;
   compare reply-keyboard labels exactly after trim.
 - `/menu`, `/start`, `☰ Menu`: send the main menu as today.
@@ -332,18 +369,24 @@ chat updates receive the immediate responses above. Allowed updates list in
 
 Auth required. Body optional `{limit?: 1..100}` (default 25).
 
-1. Reap expired leases: for `claimed` rows with `lease_expires_at <= now`,
-   move to `dead` if `attempts >= MAX_ATTEMPTS`, else to `pending` with
-   `next_attempt_at = now + backoff(attempts)`, `last_error` =
+1. Read `settings.paused`; if the D1 read fails, fail closed with HTTP 503 and
+   claim nothing (never claim ordinary work on an unknown pause state).
+2. Reap expired leases: for `claimed` rows with `lease_expires_at <= now`,
+   move to `dead` if `attempts >= MAX_ATTEMPTS` (or the stored error code is in
+   the permanent allowlist), else to `pending` with
+   `next_attempt_at = now + backoff(attempts)` and `last_error` =
    `{code:"lease_expired", message:"Claim lease expired", retryable:true, at:now}`.
-2. Atomically claim up to `limit` rows where
+3. Atomically claim up to `limit` rows where
    `status='pending' AND attempts < MAX_ATTEMPTS AND (next_attempt_at IS NULL OR next_attempt_at <= now)`
-   ordered by `update_id ASC`. A single conditional `UPDATE … RETURNING` (or
-   equivalent atomic D1 statement) must ensure two concurrent `/claim` calls
-   cannot receive the same row: set `status='claimed'`, `claim_token`, new
-   `claimed_at`, `lease_expires_at`, `attempts = attempts + 1`, clear
-   `next_attempt_at`.
-3. Response:
+   ordered by `update_id ASC`. While `paused='1'`, add the SQL predicate
+   `sender_id = OWNER_ID AND chat_type = 'private' AND command IN ('resume','status')`
+   so control commands can never be buried behind a backlog and other items
+   stay pending untouched (no attempt consumed). A single conditional
+   `UPDATE … RETURNING` (or equivalent atomic D1 statement) must ensure two
+   concurrent `/claim` calls cannot receive the same row: set
+   `status='claimed'`, `claim_token`, new `claimed_at`, `lease_expires_at`,
+   `attempts = attempts + 1`, clear `next_attempt_at`.
+4. Response:
 
 ```json
 {
@@ -372,28 +415,62 @@ All items in one call share the batch `claim_token`.
 ### 7.5 `POST /ack`
 
 Auth required. Body: `{keys: ["u:123", …], claim_token: "…"}` (1–100 unique
-valid keys; `claim_token` required).
+valid keys; `claim_token` required). Malformed body → 400.
 
 - One SQL UPDATE marks all rows matching `update_id IN (…)` and
   `status='claimed'` and `claim_token = ?` as `status='done'`,
   `acked_at=now`, `lease_expires_at=null`; `claim_token` stays stored.
-- If any requested key is not now `done` with that same token, return `409`
-  `invalid_claim` with the offending keys in `error.keys`; rows already `done`
-  with the same token count as success (retry-safe).
-- Never loop per key. Response includes `acknowledged` and `already_done`
-  arrays (or empty) and `ok:true`.
+  Mutation is fenced by both status and claim token, so a stale run whose item
+  was reclaimed by another token can never ack it (`wrong_lease`).
+- Never loop per key. The response is authoritative and HTTP 200 (not 409)
+  even for partial success; each key gets a per-key result:
+
+```json
+{
+  "schema_version": 1,
+  "ok": true,
+  "acknowledged": ["u:123"],
+  "already_done": ["u:124"],
+  "rejected": [
+    { "key": "u:125", "reason": "wrong_lease", "status": "claimed" }
+  ],
+  "results": [
+    { "key": "u:123", "outcome": "acked", "status": "done" },
+    { "key": "u:124", "outcome": "already_done", "status": "done" },
+    { "key": "u:125", "outcome": "rejected", "reason": "wrong_lease", "status": "claimed" }
+  ]
+}
+```
+
+- Rejection reasons: `invalid_key` (malformed/duplicate key), `not_found`,
+  `wrong_lease` (missing or different token), `invalid_transition` (status is
+  not claimable for ack, e.g. pending/dead). Rows already `done` with the same
+  token are `already_done` (retry-safe). Callers inspect the arrays; they do
+  not resend whole batches blindly on partial results.
 
 ### 7.6 `POST /fail`
 
-Auth required. Body: `{keys, claim_token, error: {code, message, retryable?}}`.
-Same token validation as `/ack`.
+Auth required. Body: `{keys, claim_token, error: {code, message, retryable?,
+retry_after?}}`. Error object required (`code` and `message` strings;
+`retry_after` finite seconds when present). Same fencing and per-key result
+shape as `/ack` (HTTP 200 authoritative, reasons `invalid_key`, `not_found`,
+`wrong_lease`, `invalid_transition`).
 
-- Matching claimed rows: if `attempts >= MAX_ATTEMPTS` → `dead` (`dead_at`,
-  `last_error` normalized with `at`); else → `pending` with
-  `next_attempt_at = now + backoff(attempts)`, `lease_expires_at=null`, and
-  `last_error`.
+- Permanent dead-letter is decided by an allowlist of error codes
+  (`invalid_payload`, `chat_not_found`, `bot_blocked`), not by trusting the
+  caller's `retryable` flag. Allowlisted codes → `dead` immediately.
+- Otherwise, matching claimed rows: if `attempts >= MAX_ATTEMPTS` → `dead`
+  (`dead_at`, `last_error` normalized with `at`); else → `pending` with
+  `next_attempt_at = now + retry_after` when a valid `retry_after` is given
+  (429/rate-limit semantics), otherwise `now + backoff(attempts)` with jitter,
+  `lease_expires_at=null`, `last_error`.
 - `claim_token` is retained on `dead` rows and cleared on returned `pending`
-  rows. Response lists `retried` and `dead` keys. Invalid/missing token → 409.
+  rows. Each `/fail` result includes the key's resulting `status` (and for
+  retried keys `next_attempt_at`, `attempts`), e.g.
+  `{"key":"u:123","outcome":"retried","status":"pending","attempts":2,"next_attempt_at":"…"}`
+  or `{"key":"u:124","outcome":"dead","status":"dead"}`.
+- Ambiguous send timeouts are handled only by the Worker's outbound delivery
+  (section 7.10), not by `/fail`.
 
 ### 7.7 `GET /queue` (diagnostics)
 
@@ -411,8 +488,11 @@ payload text):
 - `queue`: counts by status (pending, claimed, dead, retained done), oldest
   pending age in seconds, due-retry count, stale-notified count, and up to 10
   most recent dead items (key, dead_at, last_error, attempts).
-- `outbound`: counts by status (pending, dead, retained delivered), and up to
-  10 recent dead items (idempotency_key, dead_at, error, attempts).
+- `pause`: `paused` boolean, `paused_since`, and `held` count (pending owner
+  items currently excluded from claims by pause; 0 when not paused).
+- `outbound`: counts by status (pending, dead, retained delivered, superseded,
+  uncertain), and up to 10 recent dead/uncertain items (idempotency_key,
+  dead_at, error, attempts).
 - `cache`: key count, expired count.
 - `wake`: key_registered boolean and last `wake_at` if Phase 2 columns exist.
 
@@ -423,7 +503,7 @@ payload text):
 60–604800 (default 86400). Upserts `{text, reply_markup, updated_at,
 expires_at}`. Response `{schema_version, ok:true, expires_at}`.
 
-### 7.10 Outbound endpoints
+### 7.10 Outbound endpoints and delivery rules
 
 `POST /outbound` (auth required):
 
@@ -433,26 +513,96 @@ expires_at}`. Response `{schema_version, ok:true, expires_at}`.
   (JSON object), `reply_to_message_id`, `correlation_id`.
 - `type: "edit"`: requires `message_id` and `text`; optional `chat_id`
   (defaults to `OWNER_ID`), `parse_mode`, `reply_markup`, `correlation_id`.
+  Its `supersede_key` is always `card:<chat_id>:<message_id>`.
 - Media types: `400` error code `media_via_connector`.
+- Callers cannot set `origin` (API items are `origin='api'`).
 - Duplicate idempotency key: return the existing row with `duplicate:true`
   without sending again.
-- New item: insert `pending`, then immediately attempt delivery under a lease:
-  - `text` → Telegram `sendMessage`; `edit` → `editMessageText`.
-  - success → `status='delivered'`, `telegram_message_id` (when returned),
-    `delivered_at`, `updated_at`.
-  - failure → store structured `error` with `at`; transient errors (network,
-    HTTP 429, 5xx) schedule `next_attempt_at = now + backoff(attempts)` and
-    remain `pending`; permanent errors (other 4xx) → `dead`.
+- Creating a new item with a `supersede_key` marks older `pending` items with
+  the same key `status='superseded'` (terminal) as part of the same D1
+  batch/transaction, so a newer edit cancels queued older edits.
+- New item: insert `pending`, then immediately attempt delivery under a lease
+  (claim token + lease, same fencing pattern as queue):
+
+Delivery outcomes:
+- Success → `status='delivered'`, `outcome='delivered'` (for edits Telegram
+  accepted), `telegram_message_id` when returned, `delivered_at`,
+  `updated_at`.
+- Narrow edit special case: HTTP 400 from Telegram whose description contains
+  `message is not modified` for an `edit` item means the desired state is
+  already reached → `status='delivered'`, `outcome='already_applied'`, no
+  retry counted. No other 400 is swallowed by this rule.
+- HTTP 429 → retryable; if Telegram supplies `parameters.retry_after`, set
+  `next_attempt_at = now + retry_after`, otherwise backoff with jitter.
+- HTTP 5xx → retryable with backoff + jitter until `OUTBOUND_MAX_ATTEMPTS`,
+  then `dead`.
+- Network exception/timeout (no HTTP response):
+  - `edit` is idempotent → retry with backoff + jitter until the attempt cap.
+  - `text` is ambiguous (Telegram may have sent it; a retry can duplicate the
+    message) → do **not** auto-retry: `status='uncertain'`, structured error
+    `{code:"ambiguous_send", message, retryable:false, at}`, surfaced in
+    `/status` and `GET /outbound`. An explicit new send needs a new
+    idempotency key chosen by Muse/user.
+- Other HTTP 4xx → map known cases to the permanent allowlist codes
+  (`invalid_payload`, `chat_not_found`, `bot_blocked` → `dead`); non-allowlisted
+  errors retry with backoff until the attempt cap, then `dead`.
+- Any retry stores the structured `error` with `at`; `dead` sets `dead_at`.
 
 Response: `{schema_version:1, ok:true, duplicate:boolean, item:{id,
-idempotency_key, correlation_id, type, status, attempts, error,
-telegram_message_id, created_at, delivered_at, dead_at}}`.
+idempotency_key, correlation_id, type, status, outcome, origin, supersede_key,
+attempts, error, telegram_message_id, created_at, delivered_at, dead_at}}`.
 
 `GET /outbound?idempotency_key=…` (auth required): returns the item or 404.
 
-Delivery semantics are at-least-once: a Worker crash after Telegram accepted
-a message but before D1 recorded delivery can cause a retry duplicate. Note
-this in docs. Idempotency key prevents duplicates for repeated requests.
+Sweeper notices (`origin='sweeper'`) are created only by the cron logic in
+section 8 under the supersede rules there; they are edit items targeting an
+ack card and share that card's `supersede_key`.
+
+Delivery semantics: edits are safe to retry (`already_applied` included).
+Text sends are at-least-once only for definitive Telegram errors; ambiguous
+timeouts are parked as `uncertain` instead of retried. A Worker crash after
+Telegram accepted a message but before D1 recorded delivery can still cause a
+retry duplicate; document this limitation. Idempotency keys prevent duplicates
+for repeated requests.
+
+### 7.11 Pause and resume (Worker-owned)
+
+The Worker's `settings.paused` flag is the source of truth. The skill never
+flips it; it records commands and mirrors state from `/status`.
+
+- On an owner private-chat message whose normalized command is `/pause`
+  (allowing the `@BotName` suffix):
+  - If not already paused: set `paused='1'`, `paused_since=now`,
+    `paused_notice_sent='0'`; send an immediate confirmation (e.g.
+    "⏸ Paused — messages will be held until /resume.") and store its
+    message id as the queued update's `ack_message_id`.
+  - Always queue the `/pause` update itself (it stays pending/held while
+    paused; after resume it is claimed historically).
+  - Repeated `/pause` while paused is idempotent (no state reset; queued/held).
+- On an owner private `/resume` command:
+  - Clear `paused='0'`, set `resumed_at=now`; send an immediate confirmation
+    (e.g. "▶️ Resumed — working through queued messages.") and set that as the
+    queued update's `ack_message_id`. Queue the update; it is claimable now.
+- While paused, all other owner updates (messages, media, callbacks, menu
+  taps) are still inserted and queued, but:
+  - no "Got it" card is sent and no cached screen/menu is served;
+  - callback queries are answered with `Paused — queued` without editing the
+    message;
+  - the first held owner update in a pause episode sends one
+    "⏸ Paused — queued. Send /resume to continue." notice and sets
+    `paused_notice_sent='1'` (one notice per episode, not per message);
+    held items keep `ack_message_id=null` so replies after resume start a new
+    message;
+  - `/status` and `/resume` remain allowed (claim filter in 7.4).
+- `/status` reports `paused`, `paused_since`, and the `held` count.
+- Sweeper: while paused, held items are excluded from stale notices. After
+  resume, a grace period applies: the stale timer is measured from
+  `max(received_at, resumed_at)`, so held backlog is not immediately marked
+  stale. Dead-card notices are unaffected.
+- The skill, when it eventually claims the historical `/pause` or `/resume`
+  updates, records them in history/state and updates the confirmation card if
+  useful, but never sends a duplicate confirmation and never re-toggles the
+  Worker flag.
 
 ## 8. Cron maintenance (`scheduled()` handler)
 
@@ -460,29 +610,51 @@ Cloudflare Cron Trigger `* * * * *` (every minute), configured in the
 dashboard and documented in SETUP.md. `scheduled()` runs, in order:
 
 1. `ensureSchema`.
-2. Reap expired queue leases (same logic as `/claim` step 1) and expired
-   outbound delivery leases.
-3. Deliver due outbound items (`status='pending' AND next_attempt_at <= now`
-   or lease expired), limit ~20 per run, using the same claim-lease/send/mark
-   logic; mark `dead` at `OUTBOUND_MAX_ATTEMPTS`.
-4. Stale acknowledgement card update: for `queue` rows with
+2. Reap expired queue leases and expired outbound delivery leases. Queue
+   lease expiry follows 7.4 step 2. Outbound lease expiry is ambiguous for a
+   `text` send (the Worker may have died after sendMessage) → `status='uncertain'`
+   with `error.code='ambiguous_send'`; for `edit` it is safe → `pending` with
+   backoff/jitter (dead at the attempt cap).
+3. Deliver due outbound items (`status='pending' AND (next_attempt_at IS NULL
+   OR next_attempt_at <= now)`) with the claim-lease/send/mark logic of 7.10,
+   limit ~20 per run; apply the 7.10 error classification (429 `retry_after`,
+   5xx/network backoff+jitter for edits, ambiguous network → `uncertain` for
+   text, allowlisted 4xx → `dead`, caps at `OUTBOUND_MAX_ATTEMPTS`).
+4. Stale acknowledgement card notice, enqueued through the outbound queue
+   (never a direct Telegram edit from cron). Candidates: queue rows with
    `status IN ('pending','claimed')`, `ack_message_id IS NOT NULL`,
-   `received_at <= now - STALE_AFTER_SECONDS`, `stale_notified_at IS NULL`:
-   call `editMessageText` on the ack card once with a short "still working"
-   notice; set `stale_notified_at` after the attempt (do not spam on edits of
-   vanished messages).
-5. Dead card update: for `dead` rows with `ack_message_id IS NOT NULL` and
-   `dead_notified_at IS NULL`: edit the card once to a short failure notice
-   (no secrets); set `dead_notified_at` after the attempt.
+   `stale_notified_at IS NULL`, not held by pause, and stale timer measured
+   from `max(received_at, resumed_at)` at least `STALE_AFTER_SECONDS` old.
+   For each candidate, inspect outbound items with
+   `supersede_key = card:<chat_id>:<ack_message_id>`:
+   - an `origin='api'` edit already `delivered` → skip and set
+     `stale_notified_at` (the result is already on the card);
+   - an `origin='api'` edit still `pending` (queued/retrying) → defer (leave
+     `stale_notified_at` null; do not skip merely because it is queued);
+   - otherwise (none, or API edits all `dead`/`superseded`/`uncertain`) →
+     atomically enqueue a sweeper edit item (`origin='sweeper'`, deterministic
+     idempotency key such as `sweep:stale:<chat_id>:<ack_message_id>`,
+     `supersede_key=card:<chat_id>:<ack_message_id>`, short "still working"
+     text) using a conditional insert/batch that only succeeds when no
+     pending/delivered `origin='api'` edit exists for that key; set
+     `stale_notified_at` after enqueue. A later API edit marks the pending
+     sweeper edit `superseded`, so a final result can never be overwritten.
+5. Dead card notice: for `dead` rows with `ack_message_id IS NOT NULL` and
+   `dead_notified_at IS NULL`, apply the same supersede rules and enqueue a
+   sweeper edit (`origin='sweeper'`, idempotency key such as
+   `sweep:dead:<update_id>`, short failure notice without secrets), then set
+   `dead_notified_at`. If a final API error edit is delivered, skip; if it is
+   pending, defer; if it dead-lettered, the sweeper notice is still sent.
 6. Retention purge:
    - queue `done` where `acked_at <= now - RETENTION_DAYS`;
    - queue `dead` where `dead_at <= now - DEAD_RETENTION_DAYS`;
-   - outbound `delivered` older than `RETENTION_DAYS`; `dead` older than
-     `DEAD_RETENTION_DAYS`;
+   - outbound `delivered` and `superseded` older than `RETENTION_DAYS`;
+     `dead` and `uncertain` older than `DEAD_RETENTION_DAYS`;
    - cache rows with `expires_at <= now`.
 
 Keep total D1 statements well under the 50-subrequest free-plan limit.
-Sweeper works even when Muse is down.
+Sweeper works even when Muse is down, and all Telegram card updates go through
+the outbound queue's retry/idempotency path.
 
 ## 9. Media via Telegram connector
 
@@ -542,14 +714,27 @@ Update `skill/telegram_bot_control/SKILL.md` and
 `templates/scheduled-job.md`:
 
 - Fast path: read `state.json`, `relay.py claim`; if no items and no new
-  pending approval notices, finish silently at once.
+  pending approval notices, finish silently at once. `claim` already filters
+  to `/resume` and `/status` only while the Worker is paused; the skill does
+  not maintain a separate pause gate and never flips the Worker pause flag.
 - Process claimed items in `update_id` order with the returned `claim_token`;
   edit the ack card through outbound `edit` (idempotency keys scoped to the
-  update id, e.g. progress vs final) and send proactive text/reminders through
+  update id, e.g. progress vs final; the Worker derives the card
+  `supersede_key` automatically) and send proactive text/reminders through
   outbound `text`; media still via Telegram connector upload. Ack with token
-  after state is recorded; on a per-item failure call `fail --token` with a
-  structured error. Do not ack before recording outcome. If relay calls fail,
-  report in the final chat report; never silently fall back to getUpdates.
+  after state is recorded; inspect the per-key `acknowledged` / `already_done`
+  / `rejected` results and handle rejected keys per their reason (never
+  blindly resend the batch). On a per-item failure call `fail --token` with a
+  structured error using the allowlisted codes only for truly permanent
+  failures; inspect each key's resulting state and `next_attempt_at`. Do not
+  ack before recording outcome. If relay calls fail, report in the final chat
+  report; never silently fall back to getUpdates.
+- Pause/resume: `/pause` and `/resume` are toggled instantly by the Worker
+  when they arrive; the skill records the queued command updates in history
+  and keeps local state in sync with relay `/status` (`paused`,
+  `paused_since`), without re-sending confirmation or re-toggling. While
+  paused, `/status` is still handled. On resume, work through the backlog
+  normally (the Worker applies the stale-notice grace period).
 - Scheduled job cadence: default every **1 minute** (no-hook branch). In the
   Phase 2 hook branch, schedule the same job every **15 minutes** as a
   backstop and approval-card notice check, documenting that approval notices
@@ -658,20 +843,37 @@ README gets an honest latency budget table:
   shim (Node 22 `node:sqlite`, or equivalent fake with the same D1 API) and a
   mocked `fetch`/Telegram recorder. Cover:
   - migration from legacy schema with existing rows, fresh install, idempotent
-    re-run;
+    re-run; pause metadata backfill;
   - unauthorized sender/callback; duplicate update only acks/queues once;
   - callback `approve:`/`deny:` never overwritten; `menu:` cached screen;
     typed `/today`/labels serve cache and still queue;
   - claim atomicity (two claims never return same item), lease expiry →
-    retry/backoff → dead, max attempts, limit/order;
-  - ack token validation, idempotent ack retry, single-update query behavior,
-    fail/backoff/dead;
-  - cron stale-card edit once, dead-card edit once, retention purge, outbound
-    retry and dead-letter;
-  - outbound idempotency duplicate (no second Telegram call), edit type, media
-    rejected with `media_via_connector`;
+    retry/backoff (range with jitter) → dead, max attempts, limit/order;
+  - ack and fail per-key result contract: fencing (`wrong_lease` after
+    reclaim), `not_found`, `invalid_key`, `invalid_transition`,
+    `already_done` retry, single-update query behavior; fail allowlisted
+    permanent codes, `retry_after`, retry/backoff/dead; HTTP 200 partial
+    success;
+  - pause: webhook `/pause` toggles flag instantly, queues command, sends
+    confirmation; held update gets no ack and exactly one "Paused — queued"
+    notice per episode; cached screens/menu suppressed and callbacks answered
+    `Paused — queued`; `/claim` SQL filter returns only owner private
+    `/resume`/`/status` even with a large backlog; `/resume` clears flag and
+    sets `resumed_at`; `/claim` returns 503 (fails closed) when pause-flag
+    read fails; sweeper excludes held items and respects grace after resume;
+    `/status` shows paused/paused_since/held;
+  - cron sweeper enqueues sweeper edits via outbound, skips when API edit
+    delivered, defers while API edit pending, sends again when API edit went
+    dead, later API edit supersedes pending sweeper edit; stale/dead notice
+    once; retention purge includes done/dead/superseded/uncertain; outbound
+    retries;
+  - outbound idempotency duplicate (no second Telegram call), edit type;
+    "message is not modified" narrow 400 → delivered/`already_applied`;
+    other 400 not swallowed; 429 `retry_after`; 5xx backoff + cap; network
+    error → retry for edit, `uncertain` for text send; media rejected with
+    `media_via_connector`;
   - cache expiry/TTL;
-  - status counts/dead items, auth on every endpoint;
+  - status counts/dead/uncertain items, auth on every endpoint;
   - schema_version in responses;
   - Phase 2 (when shipped): wake-key register/rotate/clear auth, wrong/missing
     key, wake true once then false, retry after `WAKE_RETRY_SECONDS`, backoff/
