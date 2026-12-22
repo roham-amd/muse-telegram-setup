@@ -1032,6 +1032,134 @@ export async function runMaintenance(env) {
   await purgeRetention(env, nowIso, nowMs, { retentionDays, deadRetentionDays });
 }
 
+async function buildStatus(env) {
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+
+  const settingsRows = await env.DB.prepare(
+    "SELECT key, value, updated_at FROM settings WHERE key IN (?, ?, ?)"
+  ).bind("paused", "paused_since", "wake_key_hash").all();
+  const settings = new Map((settingsRows.results ?? []).map(r => [r.key, r]));
+  const paused = settings.get("paused")?.value === "1";
+  const pausedSince = paused
+    ? (settings.get("paused_since")?.value ?? settings.get("paused")?.updated_at ?? null)
+    : null;
+  const wakeKeyHash = settings.get("wake_key_hash")?.value;
+  const keyRegistered = typeof wakeKeyHash === "string" && wakeKeyHash.length > 0;
+
+  const queueRow = await env.DB.prepare(
+    `SELECT
+       COALESCE(SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END), 0) AS pending,
+       COALESCE(SUM(CASE WHEN status = 'claimed' THEN 1 ELSE 0 END), 0) AS claimed,
+       COALESCE(SUM(CASE WHEN status = 'dead' THEN 1 ELSE 0 END), 0) AS dead,
+       COALESCE(SUM(CASE WHEN status = 'done' THEN 1 ELSE 0 END), 0) AS done_retained,
+       MIN(CASE WHEN status = 'pending' THEN received_at END) AS oldest_pending_at,
+       COALESCE(SUM(CASE WHEN status = 'pending' AND next_attempt_at IS NOT NULL AND next_attempt_at <= ? THEN 1 ELSE 0 END), 0) AS due_retries,
+       COALESCE(SUM(CASE WHEN stale_notified_at IS NOT NULL THEN 1 ELSE 0 END), 0) AS stale_notified
+     FROM queue`
+  ).bind(nowIso).first();
+  const oldestMs = queueRow?.oldest_pending_at ? Date.parse(queueRow.oldest_pending_at) : NaN;
+  const oldestPendingAge = Number.isFinite(oldestMs)
+    ? Math.max(0, Math.floor((nowMs - oldestMs) / 1000))
+    : null;
+
+  const queueDead = await env.DB.prepare(
+    `SELECT update_id, dead_at, last_error, attempts FROM queue
+     WHERE status = 'dead'
+     ORDER BY dead_at DESC, update_id DESC
+     LIMIT 10`
+  ).all();
+  const queueDeadItems = (queueDead.results ?? []).map(r => ({
+    key: `u:${r.update_id}`,
+    dead_at: r.dead_at ?? null,
+    error: parseJsonOrNull(r.last_error),
+    attempts: r.attempts,
+  }));
+
+  let held = 0;
+  if (paused) {
+    const ownerRaw = env.OWNER_ID;
+    const ownerId = typeof ownerRaw === "string" && /^-?\d+$/.test(ownerRaw) ? Number(ownerRaw) : ownerRaw;
+    const heldRow = await env.DB.prepare(
+      `SELECT COUNT(*) AS c FROM queue
+       WHERE status = 'pending'
+         AND NOT (COALESCE(sender_id = ? AND chat_type = 'private' AND command IN ('resume','status'), 0) = 1)`
+    ).bind(ownerId).first();
+    held = Number(heldRow?.c ?? 0);
+  }
+
+  const outboundRow = await env.DB.prepare(
+    `SELECT
+       COALESCE(SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END), 0) AS pending,
+       COALESCE(SUM(CASE WHEN status = 'delivered' THEN 1 ELSE 0 END), 0) AS delivered,
+       COALESCE(SUM(CASE WHEN status = 'dead' THEN 1 ELSE 0 END), 0) AS dead,
+       COALESCE(SUM(CASE WHEN status = 'superseded' THEN 1 ELSE 0 END), 0) AS superseded,
+       COALESCE(SUM(CASE WHEN status = 'uncertain' THEN 1 ELSE 0 END), 0) AS uncertain
+     FROM outbound`
+  ).first();
+
+  const outboundDead = await env.DB.prepare(
+    `SELECT idempotency_key, dead_at, error, attempts FROM outbound
+     WHERE status IN ('dead', 'uncertain')
+     ORDER BY COALESCE(dead_at, updated_at) DESC, updated_at DESC
+     LIMIT 10`
+  ).all();
+  const outboundDeadItems = (outboundDead.results ?? []).map(r => ({
+    idempotency_key: r.idempotency_key,
+    dead_at: r.dead_at ?? null,
+    error: parseJsonOrNull(r.error),
+    attempts: r.attempts,
+  }));
+
+  const cacheRow = await env.DB.prepare(
+    `SELECT
+       COUNT(*) AS keys,
+       COALESCE(SUM(CASE WHEN expires_at IS NOT NULL AND expires_at <= ? THEN 1 ELSE 0 END), 0) AS expired
+     FROM cache`
+  ).bind(nowIso).first();
+
+  const wakeRow = await env.DB.prepare(
+    "SELECT MAX(wake_at) AS last_wake_at FROM queue"
+  ).first();
+
+  return {
+    schema_version: API_SCHEMA_VERSION,
+    ok: true,
+    now: nowIso,
+    queue: {
+      pending: Number(queueRow?.pending ?? 0),
+      claimed: Number(queueRow?.claimed ?? 0),
+      dead: Number(queueRow?.dead ?? 0),
+      done_retained: Number(queueRow?.done_retained ?? 0),
+      oldest_pending_age_seconds: oldestPendingAge,
+      due_retries: Number(queueRow?.due_retries ?? 0),
+      stale_notified: Number(queueRow?.stale_notified ?? 0),
+      dead_items: queueDeadItems,
+    },
+    pause: {
+      paused,
+      paused_since: pausedSince,
+      held,
+    },
+    outbound: {
+      pending: Number(outboundRow?.pending ?? 0),
+      delivered: Number(outboundRow?.delivered ?? 0),
+      dead: Number(outboundRow?.dead ?? 0),
+      superseded: Number(outboundRow?.superseded ?? 0),
+      uncertain: Number(outboundRow?.uncertain ?? 0),
+      dead_items: outboundDeadItems,
+    },
+    cache: {
+      keys: Number(cacheRow?.keys ?? 0),
+      expired: Number(cacheRow?.expired ?? 0),
+    },
+    wake: {
+      key_registered: keyRegistered,
+      last_wake_at: wakeRow?.last_wake_at ?? null,
+    },
+  };
+}
+
 export default {
   async fetch(req, env, ctx) {
     const url = new URL(req.url);
@@ -1525,6 +1653,10 @@ export default {
         ok: true,
         item: outboundItemJson(row),
       });
+    }
+    if (req.method === "GET" && url.pathname === "/status") {
+      await ensureSchema(env);
+      return Response.json(await buildStatus(env));
     }
     if (req.method === "POST" && url.pathname === "/cache") {
       await ensureSchema(env);
