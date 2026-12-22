@@ -33,6 +33,7 @@ logs/
 *.db-shm
 .wrangler/
 .dev.vars
+.superpowers/
 
 # --- Python ---
 __pycache__/
