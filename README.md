@@ -45,7 +45,8 @@ The result is a Telegram-first Muse workflow that feels fast, while keeping secu
 - ⏸️ **Worker-owned pause** — `/pause` and `/resume` toggle instantly on the webhook, hold the backlog safely, and keep `/status` and `/resume` claimable.
 - 🔒 **Owner lock** — only the authorized Telegram user ID can issue commands; other senders are politely refused.
 - 🧠 **Muse skill** — UX rules, confirmations, action-ledger usage, cache handling, outbound usage, pause mirroring, chat management, and safety guidance.
-- 💬 **Full chat management** — `/newchat`, `/chat`, `/sendchat`, `/renamechat`, `/archivechat`, `/restorechat`, `/deletechat`.
+- 💬 **Telegram chat sessions** — multiple named chats inside the bot, each with isolated history, managed from the `💬 Chats` button and `/chats` (new, switch, rename, archive/restore, delete with confirmation). A legacy `history.jsonl` moves into session 1; no Worker change is needed.
+- 🗂️ **Muse app chat management** — the existing `chat.*` chat list and controls stay available under the `Muse app chats` button and `/appchats`, `/appchat`, `/appsend`, `/appnew`, `/apprename`, `/apparchive`, `/apprestore`, `/appdelete`.
 - 📎 **Rich input** — plain language, voice, photos, documents, video, location, and forwarded messages.
 - ⏰ **Reminders and scheduled checks** — one-minute scheduled job template and Worker-cron scheduled outbound; reminders and replies use the outbound queue.
 - ⚡ **Optional wake hook (Phase 2, opt-in)** — a 5-second Muse wake hook template plus 15-minute backstop schedule; off by default, with a hash-only wake key, burst damping, and a documented security exception.
@@ -120,14 +121,28 @@ By default Muse polls the relay on a one-minute scheduled job. Optionally, you c
 | --- | --- | --- |
 | Telegram bot connector | [`connectors/custom.telegram-bot/`](connectors/custom.telegram-bot/) | Descriptor, docs, and Python helper for the Bot API, including media upload/download. |
 | Relay connector | [`connectors/custom.telegram-relay/`](connectors/custom.telegram-relay/) | Descriptor, docs, and Python helper for `claim`/`ack`/`fail`, `status`, `cache`, outbound, diagnostics, `wake-key`/`wake-key-clear`, and setup/teardown. |
-| Muse skill | [`skill/telegram_bot_control/`](skill/telegram_bot_control/) | Operating rules: owner lock, UX, confirmations, claims, outbound, pause mirroring, caching, safety. |
+| Muse skill | [`skill/telegram_bot_control/`](skill/telegram_bot_control/) | Operating rules: owner lock, UX, Telegram chat sessions, Muse app chats, confirmations, claims, outbound, pause mirroring, caching, safety. |
 | Cloudflare Worker | [`relay/worker.js`](relay/worker.js) | Webhook verification, instant ack/menu, D1 queue/outbound/cache/settings/actions, pause flag, cron maintenance, hash-only wake key, doctor/trace/recovery endpoints (worker version `1.2.0`). |
-| Templates | [`templates/`](templates/) | Bot commands, menu keyboards, state, pending actions, scheduled job, optional wake hook script. |
+| Templates | [`templates/`](templates/) | Bot commands, menu keyboards, state, pending actions, sessions helper (`sessions.py`), scheduled job, optional wake hook script. |
 | Docs | [`docs/`](docs/) | Architecture, ADR, alternatives, demo, v1.2 design spec, and release notes/changelog. |
-| Tests | [`tests/`](tests/) | Offline Node Worker tests and Python connector/helper tests. |
+| Tests | [`tests/`](tests/) | Offline Node Worker tests and Python connector/helper tests (including sessions helper). |
 
 Architecture, queue state machine, outbound rules, schema, and endpoint
 contracts are documented in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+
+### Telegram chat sessions
+
+The owner's private Telegram chat holds switchable chats stored in
+`~/workspace/telegram-bot/sessions.json`, with one JSONL history file per chat
+under `~/workspace/telegram-bot/sessions/<id>.jsonl`. `templates/sessions.py`
+(installed as `~/workspace/telegram-bot/sessions.py`) manages the registry,
+history paths, atomic writes, invariant checks, and migration of a legacy
+`history.jsonl` into session 1 "Main". Only the active chat receives new
+messages; history rotation stays read-last-50 / rewrite-to-200 above 1,000
+lines. `💬 Chats` / `/chats` lists Telegram chats with tap-first buttons
+(`sess:*` callbacks are queued by the relay and Muse edits the card through the
+outbound queue); the screen is cached under `chats` and refreshed after each
+change.
 
 ## Repository layout
 
@@ -150,7 +165,7 @@ contracts are documented in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 │   └── worker.js                    # Cloudflare Worker source (single ES module)
 ├── skill/
 │   └── telegram_bot_control/        # Muse skill definition and instructions
-├── templates/                       # Bot commands, menus, state, scheduled job, wake hook script
+├── templates/                       # Bot commands, menus, state, sessions.py, scheduled job, wake hook script
 ├── tests/
 │   ├── worker-*.test.mjs            # Offline Worker/D1/Cron behavioral tests
 │   ├── helpers/                     # D1 shim and test harness
@@ -163,12 +178,18 @@ contracts are documented in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 | Command | What it does |
 | --- | --- |
 | `/menu` | Open the control panel. |
-| `/today`, `/tasks`, `/chats`, `/pending`, `/status` | Cached status screens that refresh in the background. |
-| `/newchat Title \| first task` | Start a new chat with an initial task. |
-| `/chat 1`, `/sendchat 1 message`, `/renamechat 1 \| New name` | Open, message, or rename a chat. |
-| `/archivechat 1`, `/restorechat 1`, `/deletechat 1` | Manage chats (delete asks for confirmation and is irreversible). |
+| `/today`, `/tasks`, `/chats`, `/pending`, `/status` | Cached status screens that refresh in the background. `/chats` lists Telegram chats (sessions). |
+| `/newchat [Title] [\| first task]` | Start a new Telegram chat (default title `Chat <n>`) and make it active. |
+| `/chat 1`, `/renamechat 1 \| New name` | Switch to or rename a Telegram chat. |
+| `/archivechat 1`, `/restorechat 1`, `/deletechat 1` | Archive, restore, or delete a Telegram chat (delete asks for confirmation and is irreversible). |
+| `/appchats`, `/appchat 1`, `/appsend 1 message` | Muse app chats: list, read recent messages, or send a message. |
+| `/appnew Title`, `/apprename 1 \| New name` | Create a Muse app chat or rename one. |
+| `/apparchive 1`, `/apprestore 1`, `/appdelete 1` | Archive, restore, or delete a Muse app chat (never the main chat). |
 | `/tgchats`, `/tgchat 1` | List or inspect registered Telegram groups and channels. |
 | `/pause`, `/resume`, `/help` | Pause handling, resume, or get help. |
+
+The `💬 Chats` screen also opens `/appchats` through its `Muse app chats` button
+and offers tap-first buttons for every Telegram chat and action.
 
 Operational commands (`relay.py doctor`, `status`, `trace`, `actions`, `action-set`, `renew`, `markdown`, scheduled `outbound text --send-at`, and recovery buttons) are documented in [`SETUP.md`](SETUP.md#v12-operations-trace-and-recovery) and [`connectors/custom.telegram-relay/CONNECTOR.md`](connectors/custom.telegram-relay/CONNECTOR.md).
 

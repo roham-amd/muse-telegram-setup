@@ -18,6 +18,7 @@
 - **دکمه‌های بازیابی** — کارت‌های dead و اعلان‌های خطای outbound دکمه‌های Retry / Details / Discard دارند؛ Worker آن‌ها را فقط برای مالک در چت خصوصی و بدون قرار دادن در صف پردازش می‌کند.
 - **تمدید lease** — `relay.py renew --token <claim_token>` برای کارهای طولانی‌تر از ۳۰ دقیقه.
 - **رندر Markdown** — تبدیل امن Markdown به HTML تلگرام با `--markdown` و تقسیم متن با `relay.py markdown`.
+- **چت‌های چندگانه تلگرام (sessionها)** — چند چت نام‌دار در بات با تاریخچهٔ جداگانه؛ دکمهٔ `💬 Chats` و `/chats` امکان ساخت، جابه‌جایی، تغییر نام، آرشیو/بازگردانی و حذف با تأیید را می‌دهند. تاریخچهٔ قدیمی `history.jsonl` به session اول «Main» منتقل می‌شود و Worker تغییری لازم ندارد. چت‌های اپ Muse زیر دکمهٔ `Muse app chats` و دستورهای `/app*` باقی می‌مانند.
 
 ## شروع سریع
 
@@ -36,8 +37,8 @@ python3 ~/workspace/custom-connectors/custom.telegram-relay/bin/relay.py doctor
 ## دستورهای روزمره
 
 - `/menu`، `/today`، `/tasks`، `/chats`، `/pending`، `/status`
-- `/newchat Title | first task`، `/chat 1`، `/sendchat 1 message`، `/renamechat 1 | New name`
-- `/archivechat 1`، `/restorechat 1`، `/deletechat 1` (حذف با تأیید و برگشت‌ناپذیر)
+- چت‌های تلگرام (sessionها): `/newchat Title | first task`، `/chat 1`، `/renamechat 1 | New name`، `/archivechat 1`، `/restorechat 1`، `/deletechat 1` (حذف با تأیید و برگشت‌ناپذیر)
+- چت‌های اپ Muse: `/appchats`، `/appchat 1`، `/appsend 1 message`، `/appnew Title`، `/apprename 1 | New name`، `/apparchive 1`، `/apprestore 1`، `/appdelete 1`
 - `/tgchats`، `/tgchat 1`
 - `/pause`، `/resume`، `/help`
 

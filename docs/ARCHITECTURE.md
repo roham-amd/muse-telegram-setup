@@ -900,3 +900,63 @@ fewer than 50. New cron work adds one heartbeat write, one candidate select for
 outbound recovery notices, and at most 4 notice inserts (each a batched
 insert+mark), keeping the capped test below the limit. No new paid services are
 introduced; deferred options remain in `docs/ALTERNATIVES.md`.
+
+## 14. Telegram chat sessions
+
+Telegram-side chats are switchable sessions inside the owner's private bot
+chat. They live in the Muse workspace, not in the Worker or D1: no Worker
+code, endpoint, or D1 schema changes for this feature.
+
+### 14.1 Files and helper
+
+- `~/workspace/telegram-bot/sessions.json`: `{version:1, active_id,
+  next_number, sessions:[{id, number, title, created_at, updated_at,
+  archived}]}`. Ids are `s<number>`, numbers are monotonic and never reused,
+  and the default title is `Chat <number>`.
+- `~/workspace/telegram-bot/sessions/<id>.jsonl`: one JSONL history per chat
+  (read last 50 entries; rotate above 1,000 lines to the latest 200).
+- `templates/sessions.py` -> installed as `~/workspace/telegram-bot/sessions.py`
+  (stdlib only; `TELEGRAM_BOT_DIR` env override). Subcommands: `show`,
+  `create [--title T]`, `use <target>`, `rename <target> --title T`,
+  `archive <target>`, `restore <target>`, `delete <target> --confirm`,
+  `history-path [--session <target>]`, `touch [--session <target>]`. Each
+  prints a JSON envelope (`{"ok":true,...}` or
+  `{"ok":false,"error":"...","detail":"..."}`) and exits 0/1. Error codes:
+  `not_found`, `ambiguous_title`, `archived`, `last_session`, `title_required`,
+  `confirm_required`.
+- Targets resolve by id (`sN`), number (digits), or case-insensitive title;
+  duplicate titles return `ambiguous_title` rather than guessing.
+- Invariants: exactly one active, non-archived session always exists; the last
+  non-archived session cannot be archived or deleted (`last_session`);
+  archiving or deleting the active session switches to the most recently
+  updated other non-archived session; archived sessions cannot be activated
+  until restored; deletes require `--confirm` and remove the history file;
+  state writes are atomic (temp file + `os.replace`).
+- Migration: on the first helper call with no `sessions.json`, session 1
+  "Main" is created and a legacy `history.jsonl` is moved to
+  `sessions/s1.jsonl`.
+
+### 14.2 Routing and UX
+
+- The scheduled run reads `sessions.py show` and the active chat's
+  `history-path` when work exists; private-chat messages route to the active
+  chat and their incoming message/reply entries append there. Group messages
+  are not routed into sessions. Switching takes effect for later updates in
+  `update_id` order.
+- The cached `chats` screen (`/chats`, `💬 Chats`, `menu:chats`) lists Telegram
+  chats (active marked `✓`) with `sess:use:<id>` and `sess:actions:<id>`
+  buttons, plus `sess:new`, `sess:archived`, and `appchats:list`. The cache is
+  refreshed after each session change. Action, archived, and app-chat cards
+  use `menu:chats` as their Back button.
+- `sess:*` and `appchats:*` callbacks do not start with `menu:`, so the Worker
+  answers "Got it — working on it." and queues them without editing the card;
+  Muse edits the source card through the outbound queue and refreshes the
+  cache. Callback data carries ids only (max 64 bytes).
+- `pending_actions.json` may hold `"awaiting": {"kind":"session_rename",
+  "session_id":"...", "expires_at":"..."}` for button-driven rename input. The
+  next authorized text is consumed as the title and `awaiting` is cleared;
+  `/cancel`, expiry, or another callback/command clears stale state before
+  normal handling.
+- Muse-app chats keep their existing `chat.*` behavior and safeguards; their
+  commands use the `/app*` namespace and open from the `Muse app chats` button
+  (`appchats:list`).
