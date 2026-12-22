@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-This project is a setup package maintained on the `main` branch. Security fixes are applied there; the current release is v1.2.0 (see `CHANGELOG.md`).
+This project is a setup package maintained on the `main` branch. Security fixes are applied there; the current release is v1.0.0 (see `CHANGELOG.md`).
 
 ## Reporting a vulnerability
 
@@ -39,7 +39,7 @@ Out of scope:
 - Vulnerabilities in Telegram, Cloudflare, Muse, or other third-party services. Report those to the respective vendor.
 - Rate-limiting or spam against a deployed bot that does not expose other users' data.
 
-## Relay queue security (v1.1 and v1.2)
+## Relay queue security
 
 - **Endpoint authentication.** `GET /health` is the only unauthenticated read and returns only `ok`, service name, `schema_version`, and `worker_version`. `POST /telegram` requires the `X-Telegram-Bot-Api-Secret-Token` webhook secret. Every management endpoint — `/queue`, `/claim`, `/renew`, `/ack`, `/fail`, `/cache`, `/outbound` (POST and GET), `/status`, `/doctor`, `/trace`, `/action`, `/actions`, `/sync/sessions`, `/sync/pending`, `/setup`, `/teardown`, and `/wake-key` (POST and DELETE) — requires `Authorization: Bearer <RELAY_API_KEY>`. Missing or wrong auth returns `403`. Bearer comparison is constant-time and fails closed when `RELAY_API_KEY` is missing or empty. The one other endpoint, `POST /wake-check`, is not bearer-authenticated: it requires the separate `X-Muse-Wake-Key` wake-key header described under "Wake key exception"; a missing/empty header is rejected with JSON `403` before any D1 work.
 - **Claim and lease fencing.** `POST /claim` leases up to the requested limit with a fresh per-call claim token, `claimed_at`, `first_claimed_at`, and `lease_expires_at`. `POST /ack` and `POST /fail` require that token and mutate only rows that are still `claimed` with the matching token; a stale or overlapping run receives `wrong_lease` and cannot ack, fail, or renew work reclaimed by another run. `POST /renew` extends only matching claimed rows for that token. Batch endpoints return HTTP 200 with per-key results; malformed bodies get 400 and bad auth gets 403. Outbound deliveries use the same lease/claim-token fencing; the 300-second outbound delivery lease prevents two workers from sending the same item concurrently.
@@ -48,7 +48,7 @@ Out of scope:
 - **Outbound idempotency and ambiguity.** `idempotency_key` is unique; a duplicate request returns the existing item (`duplicate: true`) without sending again. Edits derive `supersede_key = card:<chat_id>:<message_id>` so a newer edit marks older pending edits superseded in the same D1 batch, and sweeper notices never overwrite a delivered or pending API edit. Only an `edit` HTTP 400 containing `message is not modified` maps to `delivered`/`already_applied`; no other 400 is swallowed. A network error or timeout on a `text` send is ambiguous, so the item parks as `uncertain` (`ambiguous_send`) and is not retried automatically; edits retry safely. Text sends remain at-least-once for definitive Telegram errors, and a Worker crash after Telegram accepts a message but before D1 records delivery can still cause a retry duplicate. Media types are rejected by `/outbound` (`media_via_connector`) and use the Telegram bot connector; never place secrets in media paths or logs. `send_at` is accepted only for text, stored as `scheduled_for`/`next_attempt_at`, and delivered by cron; a duplicate idempotency key returns the existing scheduled item.
 - **Tokens and logs.** Treat claim tokens as short-lived credentials: do not paste them into chat, history files, or logs beyond what the helper needs for the current ack/fail/renew call. `/status` omits message payload text and never exposes secrets; `GET /queue` and `GET /trace` return payload content (including message text) for diagnostics and are protected by bearer auth only. `GET /outbound` returns item metadata (status, idempotency key, error, timestamps) without the message body and also requires bearer auth. Helper HTTP errors truncate the response body to 500 characters.
 
-### v1.2 operations, doctor, action ledger, and recovery
+### Operations, doctor, action ledger, and recovery
 
 - **Doctor.** `GET /doctor` requires bearer auth and returns only presence booleans/details for `BOT_TOKEN`, `WEBHOOK_SECRET`, `RELAY_API_KEY`, and `OWNER_ID`; it never returns the secret values. It calls Telegram `getMe`, `getWebhookInfo`, and `getMyCommands` with the Worker's bot token; those responses are summarized, not echoed wholesale (webhook URL mismatch and a truncated `last_error_message` may appear). It checks the D1 schema marker and `cron_last_run_at` freshness (180 s threshold). Not every failure can be caught without Cloudflare API access (for example a deleted Cron Trigger is detected as a stale heartbeat, not configuration).
 - **Trace.** `GET /trace?key=u:<update_id>` returns the queue payload, correlated outbound items, action-ledger rows, and a timeline; it is a bearer-only diagnostic endpoint and should be treated as sensitive as `/queue`. Correlation IDs are derived from `u:<update_id>:...` outbound idempotency keys or supplied explicitly.

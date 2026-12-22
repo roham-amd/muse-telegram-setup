@@ -1,6 +1,6 @@
-# v1.2 Free-Plan Demo
+# Free-Plan Demo
 
-A short walkthrough of the v1.2 operations, traceability, and recovery features
+A short walkthrough of the operations, traceability, and recovery features
 using only the free Cloudflare Worker + D1 plan and local tooling. No paid
 service, R2 bucket, or new dependency is needed. Never paste tokens, keys, or
 claim tokens into chat or logs.
@@ -28,7 +28,7 @@ secrets, `* * * * *` Cron Trigger, and `relay.py setup`:
 python3 ~/workspace/custom-connectors/custom.telegram-relay/bin/relay.py doctor
 ```
 
-Expected JSON has `worker_version: "1.2.0"`, `ok: true`, and all checks true:
+Expected JSON has `worker_version: "1.0.0"`, `ok: true`, and all checks true:
 `secrets`, `owner_lock`, `schema`, `cron`, `bot_token`, `webhook`, `bot_commands`.
 The response never contains secret values.
 
@@ -43,7 +43,7 @@ relay.py status
 
 Look for:
 
-- `worker_version: "1.2.0"`
+- `worker_version: "1.0.0"`
 - `cron.last_run_at` within the last ~3 minutes and `cron.stale: false`
 - `queue.pickup_latency_seconds`, `outbound.discarded`, `outbound.due_retries`
 - `actions` counts

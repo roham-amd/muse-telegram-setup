@@ -1,6 +1,6 @@
 # Muse + personal Telegram bot + instant relay — complete setup
 
-End state: Telegram is your main Muse controller. A Cloudflare relay receives the Telegram webhook, acknowledges you instantly with typing, a "Got it" card, and a no-AI fast path for menu, help, status, pending choices, pause/resume, and Telegram session management; Today/Tasks use cached screens and Chats/Status/Approvals render from D1. Muse's one-minute scheduled job leases updates with `claim`, does the work, sends edits/replies through the outbound queue, and acks with the claim token. A one-minute Cron Trigger on the Worker reaps expired leases, retries outbound items, sends stale/failure card notices once, and purges old rows. v1.2 adds a health `doctor`, `/health` and `/status` metrics/worker version, end-to-end `trace`, an action ledger for side effects, Retry/Details/Discard recovery buttons on failure cards, lease renewal, scheduled outbound text, and Markdown-to-Telegram-HTML rendering — all on the free Cloudflare Worker + D1 plan. Chat management, Approve/Deny buttons, approval notices, voice/photo/document handling, reminders, and group/channel management work from Telegram. Secure Muse approval cards, payments, and credential entry still need the Muse app.
+End state: Telegram is your main Muse controller. A Cloudflare relay receives the Telegram webhook, acknowledges you instantly with typing, a "Got it" card, and a no-AI fast path for menu, help, status, pending choices, pause/resume, and Telegram session management; Today/Tasks use cached screens and Chats/Status/Approvals render from D1. Muse's one-minute scheduled job leases updates with `claim`, does the work, sends edits/replies through the outbound queue, and acks with the claim token. A one-minute Cron Trigger on the Worker reaps expired leases, retries outbound items, sends stale/failure card notices once, and purges old rows. The relay adds a health `doctor`, `/health` and `/status` metrics/worker version, end-to-end `trace`, an action ledger for side effects, Retry/Details/Discard recovery buttons on failure cards, lease renewal, scheduled outbound text, and Markdown-to-Telegram-HTML rendering — all on the free Cloudflare Worker + D1 plan. Chat management, Approve/Deny buttons, approval notices, voice/photo/document handling, reminders, and group/channel management work from Telegram. Secure Muse approval cards, payments, and credential entry still need the Muse app.
 
 ## What is in this package
 
@@ -10,7 +10,7 @@ End state: Telegram is your main Muse controller. A Cloudflare relay receives th
 - `skill/telegram_bot_control/` — the Muse skill with owner-lock, UX, Telegram chat sessions (history routing, Chats screen, commands, callbacks, awaiting input), Muse app chats, confirmations, claims, outbound, pause mirroring, cache, and safety rules.
 - `relay/src/` — Cloudflare Worker modules. `relay/worker.js` is the source entry. Dashboard paste uses the generated single file `relay/worker.bundle.js`.
 - `templates/` - state, pending actions, `sessions.py` (Telegram chat session helper) with `sessions_store.py`, bot commands, menu keyboards, the scheduled job body (one-minute default, 15-minute hook-mode backstop), and the optional wake hook script template `templates/muse-queue-wake.sh`.
-- `docs/` — architecture, decision records (0001, 0002), alternatives, demo, and the v1.1/v1.2 design specs.
+- `docs/` — architecture, decision records (0001, 0002), alternatives, demo, and the design specs.
 - `tests/` — offline Worker and Python tests.
 
 No secrets, tokens, chat history, or personal IDs are included. Never paste a bot token, webhook secret, relay key, or claim token into any chat.
@@ -84,7 +84,7 @@ Your Muse will:
    - placement: `bearer_header`
    - API host: your Worker host
    - You enter the same `RELAY_API_KEY` value on the secure page.
-3. Verify `GET /health` (returns `schema_version: 1` and `worker_version: "1.2.0"`; no auth) and authenticated `GET /status` (queue/pause/outbound/actions/cache/wake/cron summaries, no message text). The helper sends a custom User-Agent because Cloudflare blocks Python's default user agent with error 1010.
+3. Verify `GET /health` (returns `schema_version: 1` and `worker_version: "1.0.0"`; no auth) and authenticated `GET /status` (queue/pause/outbound/actions/cache/wake/cron summaries, no message text). The helper sends a custom User-Agent because Cloudflare blocks Python's default user agent with error 1010.
 4. Run the one-time fast-path sync so the Worker can handle sessions and pending choices without AI: `relay.py sync-sessions` and `relay.py sync-pending` (session sync merges safely; add `--replace` only for an explicit Muse-side replace/delete). Deterministic actions (`/menu`, `/start`, `/help`, `/status`, `/pending`, `/pause`, `/resume`, session management, and chat-level decisions) are then handled in the Worker and never queued; structured intents (decisions, `/newchat` first task, `/cancel` cleanup, session-delete cleanup) queue once. Muse mirrors the active session and recorded decisions back with `relay.py sessions --write` and `relay.py pending --write` before AI work.
 5. Verify `relay.py claim` works (it should return `claim_token: null` and `items: []` on an empty queue). `relay.py queue` remains available as a read-only diagnostics view only; the scheduled job uses `claim`. Run `relay.py doctor` after the first cron tick (up to ~1 minute after saving the trigger) and confirm every check is `ok: true`; `doctor` reports missing/mismatched items without printing secret values.
 6. Call relay `/setup`, which sets the Telegram webhook using the Cloudflare secrets, then verify with Telegram `getWebhookInfo`.
@@ -96,7 +96,7 @@ Your Muse will:
 
 Optional hook mode is documented below. The default remains the one-minute scheduled job; the wake endpoints (`/wake-key`, `/wake-check`) are deployed with the Worker, but no wake key is registered and no hook is enabled unless you choose hook mode.
 
-## v1.2 operations, trace, and recovery
+## Operations, trace, and recovery
 
 Run these checks after deploy or when a request fails; all use the existing relay credential and free plan.
 
@@ -178,7 +178,7 @@ Setup steps:
      key = (pathlib.Path.home() / "workspace/telegram-bot/wake.key").read_text().strip()
      req = urllib.request.Request(
          "https://YOUR_WORKER_HOST/wake-check", data=b"", method="POST",
-         headers={"X-Muse-Wake-Key": key, "User-Agent": "Muse-Telegram-Relay/1.2"})
+         headers={"X-Muse-Wake-Key": key, "User-Agent": "Muse-Telegram-Relay/1.0"})
      try:
          with urllib.request.urlopen(req, timeout=4) as r:
              print(r.read().decode())

@@ -16,7 +16,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 def request(base, host, method, path, payload=None):
     data = json.dumps(payload).encode() if payload is not None else None
     req = urllib.request.Request(base + path, data=data, method=method,
-                                 headers={"content-type": "application/json", "user-agent": "Muse-Telegram-Relay/1.2"})
+                                 headers={"content-type": "application/json", "user-agent": "Muse-Telegram-Relay/1.0"})
     add_surrogate_to_request(req, "custom.telegram-relay", allowed_hosts=[host])
     try:
         with urllib.request.build_opener(NoRedirect()).open(req, timeout=30) as response:

@@ -7,6 +7,9 @@
 Instant acknowledgements, cached menus, approvals, reminders, and chat management — powered by a Telegram bot, a Muse skill, and a Cloudflare Worker relay.
 
 [![CI](https://github.com/roham-amd/muse-telegram-setup/actions/workflows/ci.yml/badge.svg)](https://github.com/roham-amd/muse-telegram-setup/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/roham-amd/muse-telegram-setup?display_name=tag)](https://github.com/roham-amd/muse-telegram-setup/releases/latest)
+[![Node.js >=22.19](https://img.shields.io/badge/node-%3E%3D22.19-339933?logo=node.js&logoColor=white)](package.json)
+[![Cloudflare Workers](https://img.shields.io/badge/Cloudflare-Workers-F38020?logo=cloudflare&logoColor=white)](https://workers.cloudflare.com/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
 [![Security Policy](https://img.shields.io/badge/security-policy-blue.svg)](SECURITY.md)
@@ -70,7 +73,7 @@ The result is a Telegram-first Muse workflow that feels fast, while keeping secu
 2. **Hand the package to your Muse.** Attach or paste [`PROMPT_FOR_YOUR_MUSE.md`](PROMPT_FOR_YOUR_MUSE.md) together with this repository. It walks your Muse through installing the connectors and skill, registering credentials securely, and verifying the bot.
 3. **Deploy the Cloudflare relay** following [`SETUP.md`](SETUP.md). CLI deploy requires Node.js 22.19+ and `OWNER_ID` in the environment; on the first CLI deploy run `npx cf deploy --secrets-file .dev.vars`, which creates Worker `roham-muse-relay`, D1 `roham-muse-queue`, binds `DB`, stores the secrets `BOT_TOKEN`, `WEBHOOK_SECRET`, `RELAY_API_KEY`, sets `OWNER_ID`, and adds the one-minute Cron Trigger `* * * * *`. Dashboard users paste `relay/worker.bundle.js` and create the D1 database, Worker, `DB` binding, secrets, `OWNER_ID` text variable, and Cron Trigger manually as listed in `SETUP.md`. The D1 schema migrates automatically on the first request.
 4. **Give your Muse only the Worker URL.** It updates `YOUR_WORKER_HOST`, registers the relay credential, runs `/setup`, switches the scheduled job to claim/ack queue pickup with outbound replies, and runs `relay.py doctor` after the first cron tick (schema migrates automatically on the first request; the cron heartbeat needs up to a minute).
-5. **Say `/menu` in Telegram** and tap a button to test the relay; confirm `relay.py doctor` is all green and `relay.py status` shows `worker_version: "1.2.0"` and a fresh `cron.last_run_at`.
+5. **Say `/menu` in Telegram** and tap a button to test the relay; confirm `relay.py doctor` is all green and `relay.py status` shows `worker_version: "1.0.0"` and a fresh `cron.last_run_at`.
 
 Detailed, step-by-step instructions live in [`SETUP.md`](SETUP.md).
 
@@ -106,7 +109,7 @@ sequenceDiagram
 | Stage | Typical | Notes |
 | --- | --- | --- |
 | Webhook → immediate ack / cached screen | < 1 s | Worker inline. |
-| Message → Muse pickup (no hook) | 0–60 s | One-minute scheduled run (default v1.2). |
+| Message → Muse pickup (no hook) | 0–60 s | One-minute scheduled run (default). |
 | Message → Muse pickup (optional hook mode) | Single wake: 8.4 s hook → worker start, ~21 s hook → done (Phase 0) | Opt-in Phase 2 mode; default remains the one-minute job. 5 s `/wake-check` poll plus Muse wake time. Back-to-back wakes serialize (up to 97.8 s hook → start in Phase 0), so the hook template damps bursts to one wake per `MUSE_WAKE_MIN_INTERVAL_SECS` (default 20 s). |
 | Agent thinking/tools | variable | The real bottleneck. |
 | Outbound text/edit delivery | < 1 s typical; retries on transient failure | Worker sends inline; cron retries due items. |
@@ -131,9 +134,9 @@ By default Muse polls the relay on a one-minute scheduled job. Optionally, you c
 | Telegram bot connector | [`connectors/custom.telegram-bot/`](connectors/custom.telegram-bot/) | Descriptor, docs, and Python helper for the Bot API, including media upload/download. |
 | Relay connector | [`connectors/custom.telegram-relay/`](connectors/custom.telegram-relay/) | Descriptor, docs, and Python helpers (`relay.py` with `relay_state.py`, `relay_markdown.py`, `relay_client.py`) for `claim`/`ack`/`fail`, `status`, `cache`, outbound, diagnostics, `wake-key`/`wake-key-clear`, `sync-sessions`/`sessions`, `sync-pending`/`pending`, and setup/teardown. |
 | Muse skill | [`skill/telegram_bot_control/`](skill/telegram_bot_control/) | Operating rules: owner lock, UX, Telegram chat sessions, Muse app chats, confirmations, claims, outbound, pause mirroring, caching, safety. |
-| Cloudflare Worker | [`relay/src/`](relay/src/), [`relay/worker.js`](relay/worker.js), [`relay/worker.bundle.js`](relay/worker.bundle.js) | Webhook verification, instant ack/menu, D1 queue/outbound/cache/settings/actions, pause flag, cron maintenance, hash-only wake key, doctor/trace/recovery endpoints (worker version `1.2.0`). |
+| Cloudflare Worker | [`relay/src/`](relay/src/), [`relay/worker.js`](relay/worker.js), [`relay/worker.bundle.js`](relay/worker.bundle.js) | Webhook verification, instant ack/menu, D1 queue/outbound/cache/settings/actions, pause flag, cron maintenance, hash-only wake key, doctor/trace/recovery endpoints (worker version `1.0.0`). |
 | Templates | [`templates/`](templates/) | Bot commands, menu keyboards, state, pending actions, sessions helper (`sessions.py` + `sessions_store.py`), scheduled job, optional wake hook script. |
-| Docs | [`docs/`](docs/) | Architecture, ADR, alternatives, demo, v1.2 design spec, and release notes/changelog. |
+| Docs | [`docs/`](docs/) | Architecture, ADR, alternatives, demo, design specs, and release notes/changelog. |
 | Tests | [`tests/`](tests/) | Offline Node Worker tests and Python connector/helper tests (including sessions helper). |
 
 Architecture, queue state machine, outbound rules, schema, and endpoint
@@ -162,7 +165,7 @@ and `pending --write` mirror them atomically.
 .
 ├── PROMPT_FOR_YOUR_MUSE.md          # Paste this to your Muse to install everything
 ├── README.fa.md                     # Persian overview and quick start
-├── CHANGELOG.md                     # Release history (v1.2.0)
+├── CHANGELOG.md                     # Release history (v1.0.0)
 ├── SETUP.md                         # Complete setup, daily use, rollback, troubleshooting
 ├── SECURITY.md                      # Security policy, scope, and handling secrets
 ├── connectors/
@@ -171,7 +174,7 @@ and `pending --write` mirror them atomically.
 ├── docs/
 │   ├── ARCHITECTURE.md              # Components, queue/outbound/pause/cron, schema, APIs
 │   ├── ALTERNATIVES.md              # Deferred file-queue transport and R2 triggers
-│   ├── DEMO.md                      # Free-plan v1.2 walkthrough
+│   ├── DEMO.md                      # Free-plan walkthrough
 │   └── adr/                         # Architecture decision records (0001, 0002)
 ├── cloudflare.config.ts             # cf Worker config (bindings, secrets, cron)
 ├── wrangler.config.ts               # Wrangler bundler settings for cf build/deploy

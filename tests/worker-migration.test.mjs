@@ -17,7 +17,7 @@ test("fresh schema has v1 tables, columns and version", async (t) => {
   for (const c of ["update_id","action_key","status","detail","created_at","updated_at"]) assert.ok(acols.includes(c), c);
 });
 
-test("v1.1 database migrates in place to v1.2 and keeps rows", async (t) => {
+test("legacy database migrates in place to the current schema and keeps rows", async (t) => {
   const h = createHarness(); t.after(() => h.close());
   h.exec("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)");
   h.exec("CREATE TABLE queue (update_id INTEGER PRIMARY KEY, payload TEXT NOT NULL, ack_message_id INTEGER, received_at TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', claim_token TEXT, claimed_at TEXT, lease_expires_at TEXT, attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at TEXT, last_error TEXT, acked_at TEXT, dead_at TEXT, stale_notified_at TEXT, dead_notified_at TEXT, wake_at TEXT, sender_id INTEGER, chat_type TEXT, command TEXT)");

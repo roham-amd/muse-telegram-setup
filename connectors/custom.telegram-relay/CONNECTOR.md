@@ -3,7 +3,7 @@
 - `custom.telegram-relay` connects Muse to Your Cloudflare Worker relay at `https://YOUR_WORKER_HOST`. The relay receives Telegram webhooks for @YOUR_BOT_USERNAME, acknowledges you instantly, and queues owner updates in D1 for Muse's one-minute pickup (or the opt-in wake hook).
 - Auth is an API key in the `Authorization: Bearer` header, registered with placement `bearer_header` for host `YOUR_WORKER_HOST`. Never ask you to paste the relay key, webhook secret, or bot token in chat. Do not put secrets or claim tokens in chat messages or logs; the helper obtains the relay key from the credential helper.
 - Verified on 2026-12-22: health endpoint ok, unauthenticated queue rejected, authenticated queue returned empty, relay `/setup` set the Telegram webhook, and `getWebhookInfo` confirmed the relay URL with allowed updates message, edited_message, callback_query, my_chat_member, and message_reaction.
-- The helper must send a non-default User-Agent. Cloudflare returned error 1010 for the default Python urllib user agent on 2026-12-22; the helper sends `Muse-Telegram-Relay/1.2` and refuses redirects.
+- The helper must send a non-default User-Agent. Cloudflare returned error 1010 for the default Python urllib user agent on 2026-12-22; the helper sends `Muse-Telegram-Relay/1.0` and refuses redirects.
 
 ## Commands
 
@@ -36,7 +36,7 @@ python3 ~/workspace/custom-connectors/custom.telegram-relay/bin/relay.py teardow
 
 ### Doctor
 
-- `doctor` calls authenticated `GET /doctor` and returns a checklist: `secrets` (presence only; never values), `owner_lock`, `schema`/v1.2 migration readiness, `cron` heartbeat freshness (fails if older than 180 seconds), `bot_token` (`getMe`), `webhook` (`getWebhookInfo` URL must match the Worker origin), and `bot_commands` (`getMyCommands` non-empty). It also returns `manual_steps` for the live `/menu` tap test.
+- `doctor` calls authenticated `GET /doctor` and returns a checklist: `secrets` (presence only; never values), `owner_lock`, `schema`/migration readiness, `cron` heartbeat freshness (fails if older than 180 seconds), `bot_token` (`getMe`), `webhook` (`getWebhookInfo` URL must match the Worker origin), and `bot_commands` (`getMyCommands` non-empty). It also returns `manual_steps` for the live `/menu` tap test.
 - Run `doctor` after deploying/redeploying the Worker, after the first cron run, and whenever a setup step seems off. A failed `cron` check means the `* * * * *` Cron Trigger is missing, not yet run, or D1 cannot be read.
 
 ### Claim, renew, ack, and fail
@@ -50,7 +50,7 @@ python3 ~/workspace/custom-connectors/custom.telegram-relay/bin/relay.py teardow
 
 ### Status, doctor, and trace
 
-- `status` returns `schema_version`, `worker_version`, `now`, and summaries for `queue`, `pause`, `outbound`, `actions`, `cache`, `wake`, and `cron`, including counts and recent dead/uncertain items, without message payload text. v1.2 adds `queue.pickup_latency_seconds {avg, max, samples}`, `outbound.discarded`, `outbound.due_retries`, `actions {started, succeeded, failed, unknown}`, and `cron {last_run_at, age_seconds, stale}` (180 s threshold). Use it to diagnose backlog, retries, pause state, wake registration, dead items, action ledger state, and Worker cron health.
+- `status` returns `schema_version`, `worker_version`, `now`, and summaries for `queue`, `pause`, `outbound`, `actions`, `cache`, `wake`, and `cron`, including counts and recent dead/uncertain items, without message payload text. It includes `queue.pickup_latency_seconds {avg, max, samples}`, `outbound.discarded`, `outbound.due_retries`, `actions {started, succeeded, failed, unknown}`, and `cron {last_run_at, age_seconds, stale}` (180 s threshold). Use it to diagnose backlog, retries, pause state, wake registration, dead items, action ledger state, and Worker cron health.
 - `trace u:<update_id>` calls authenticated `GET /trace?key=u:<id>` and returns the queue row, correlated outbound items, action-ledger entries, and an ordered timeline. Correlation IDs are derived automatically when an outbound idempotency key starts with `u:<update_id>:`; explicit `--correlation-id` values are preserved.
 - `action-set --update-id N --key KEY --status S [--detail TEXT]` upserts one action-ledger row (`started`, `succeeded`, `failed`, or `unknown`). `actions --update-id N [--key KEY]` lists entries for an update. Use the ledger for side effects outside the Worker; never put secrets in detail. It prevents automatic replay of recorded side effects, but cannot make external systems exactly-once if they lack their own idempotency.
 - `cache KEY --text TEXT [--reply-markup JSON] [--ttl-seconds N]` upserts a cached reply for `KEY` (lowercase letters, digits, `_`, `-`; max 40 characters). `--reply-markup` is a JSON object. `--ttl-seconds` is an integer from 60 to 604800 (default 86400); the response includes `expires_at`.

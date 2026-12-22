@@ -16,7 +16,7 @@ export const SCREEN_LABELS = new Map([
 ]);
 
 export const API_SCHEMA_VERSION = 1;
-export const WORKER_VERSION = "1.2.0";
+export const WORKER_VERSION = "1.0.0";
 export const CRON_STALE_AFTER_SECONDS = 180;
 export const ACTION_STATUSES = new Set(["started", "succeeded", "failed", "unknown"]);
 

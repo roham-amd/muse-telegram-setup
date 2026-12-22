@@ -93,7 +93,7 @@ export async function ensureSchema(env) {
   ).all();
   const markers = new Map((markerRows.results ?? []).map(r => [r.key, r.value]));
   if (markers.get("db_schema_version") === String(API_SCHEMA_VERSION)) {
-    // v1.1 adds queue.dead_at; upgrade already-migrated v1 databases once.
+    // Legacy upgrade adds queue.dead_at; upgrade already-migrated v1 databases once.
     if (markers.get("queue_dead_at_v1") !== "1") {
       await addMissingColumns(env, "queue", [["dead_at", "TEXT"]]);
       await setSetting(env, "queue_dead_at_v1", "1");

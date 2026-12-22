@@ -122,7 +122,7 @@ export async function buildDoctor(env, origin) {
     const markers = new Map((markerRows.results ?? []).map(r => [r.key, r.value]));
     schemaOk = markers.get("db_schema_version") === String(API_SCHEMA_VERSION)
       && markers.get("relay_v12_ready") === "1";
-    schemaDetail = `schema ${markers.get("db_schema_version") ?? "missing"}; v1.2 migration ${markers.get("relay_v12_ready") === "1" ? "ready" : "not ready"}`;
+    schemaDetail = `schema ${markers.get("db_schema_version") ?? "missing"}; migration ${markers.get("relay_v12_ready") === "1" ? "ready" : "not ready"}`;
     const lastRun = await getSetting(env, "cron_last_run_at");
     if (!lastRun) {
       cronOk = false;

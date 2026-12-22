@@ -25,7 +25,7 @@ test("doctor reports all checks healthy after cron heartbeat and never returns s
   const res = await h.api("GET", "/doctor");
   assert.equal(res.status, 200);
   assert.equal(res.data.schema_version, 1);
-  assert.equal(res.data.worker_version, "1.2.0");
+  assert.equal(res.data.worker_version, "1.0.0");
   assert.equal(res.data.ok, true);
   assert.ok(res.data.checked_at);
   assert.deepEqual(res.data.checks.map(c => c.id), [

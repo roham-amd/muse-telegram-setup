@@ -1,16 +1,17 @@
-# ADR 0002: v1.2 operations, traceability, and recovery on the free plan
+# ADR 0002: Operations, traceability, and recovery on the free plan
 
 - Status: Accepted
 - Date: 2026-12-22
-- Deciders: repo maintainer and v1.2 implementation
+- Deciders: repo maintainer and implementation review
 - Architecture: [`docs/ARCHITECTURE.md`](../ARCHITECTURE.md)
 - Changelog: [`CHANGELOG.md`](../../CHANGELOG.md)
 
 ## Context
 
-v1.1 made the relay queue reliable (lease claims, retries, dead-lettering,
-outbound text/edit, pause, cron, optional wake hook), but operators still had to
-guess why something failed and had no in-Telegram way to act on dead work. The
+The queue reliability work (lease claims, retries, dead-lettering, outbound
+text/edit, pause, cron, optional wake hook) gave the relay durable work
+handling, but operators still had to guess why something failed and had no
+in-Telegram way to act on dead work. The
 free Cloudflare plan (100,000 Worker requests/day, 50 subrequests per
 invocation, no new paid services) remains a hard constraint.
 
@@ -20,7 +21,7 @@ invocation, no new paid services) remains a hard constraint.
    (never values), owner lock, schema/migration readiness, cron heartbeat
    freshness, Telegram bot identity, webhook URL, and registered commands, with
    manual steps for the live `/menu` tap test.
-2. **Extend `/status` and `/health`** with worker version `1.2.0`, a persisted
+2. **Extend `/status` and `/health`** with worker version `1.0.0`, a persisted
    cron heartbeat, pickup latency from `first_claimed_at`, outbound due/discard
    counts, and action-ledger counts. No message text in `/status`.
 3. **Add trace/correlation**: derive `correlation_id = u:<update_id>` from
@@ -45,8 +46,8 @@ invocation, no new paid services) remains a hard constraint.
    `docs/ALTERNATIVES.md` and `SETUP.md`.
 
 All schema changes migrate idempotently via `relay_v12_ready` while API
-`schema_version` stays `1`. The Worker remains a single zero-dependency ES
-module on the free plan.
+`schema_version` stays `1`. The Worker is authored as modules and bundled for
+deployment, with a dependency-free runtime on the free plan.
 
 ## Consequences
 
@@ -81,7 +82,7 @@ module on the free plan.
   operational overhead.
 - **R2 media queue now** — rejected; media is still sent while Muse is online
   and the revisit triggers in `docs/ALTERNATIVES.md` are not met.
-- **Priority lanes and cooperative cancel in v1.2** — rejected for scope; it
+- **Priority lanes and cooperative cancel in this release** — rejected for scope; it
   needs Muse-side checkpoints and a scheduler contract.
 - **New paid observability/alerting/queue services** — rejected; `/status`,
   `doctor`, `trace`, and recovery buttons use the existing free Worker/D1 and

@@ -1,15 +1,15 @@
-# Architecture — Telegram relay and queue (v1.2)
+# Architecture — Telegram relay and queue (v1.0.0)
 
-This document describes how the `muse-telegram-setup` relay works in v1.2: the
+This document describes how the `muse-telegram-setup` relay works in v1.0.0: the
 Cloudflare Worker and D1 schema, queue and outbound lifecycles, pause behavior,
-cron maintenance, HTTP contracts, security model, and latency expectations. v1.1
-established lease claims, retries, durable outbound, pause, and the optional
-wake hook; v1.2 adds doctor, trace/correlation, the action ledger, recovery
-buttons, lease renewal, scheduled outbound, Markdown rendering, and richer
-`/status` metrics on the same free Worker + D1 plan.
+cron maintenance, HTTP contracts, security model, and latency expectations. It
+includes lease claims, retries, durable outbound, pause, the optional wake hook,
+doctor, trace/correlation, the action ledger, recovery buttons, lease renewal,
+scheduled outbound, Markdown rendering, and richer `/status` metrics on the same
+free Worker + D1 plan.
 
 - Decision records: [`docs/adr/0001-keep-cloudflare-relay-and-upgrade-queue.md`](adr/0001-keep-cloudflare-relay-and-upgrade-queue.md),
-  [`docs/adr/0002-v1.2-operations-recovery.md`](adr/0002-v1.2-operations-recovery.md)
+  [`docs/adr/0002-operations-recovery.md`](adr/0002-operations-recovery.md)
 - Alternatives and future options: [`docs/ALTERNATIVES.md`](ALTERNATIVES.md)
 - Security policy: [`SECURITY.md`](../SECURITY.md)
 - Release history: [`CHANGELOG.md`](../CHANGELOG.md)
@@ -22,7 +22,7 @@ buttons, lease renewal, scheduled outbound, Markdown rendering, and richer
 | D1 database (`DB`) | Created by `cf deploy` or in the Cloudflare dashboard | Stores `settings`, `queue`, `outbound`, `actions`, `cache`, and the fast-path tables `tg_sessions`, `tg_pending`, `tg_seen`, and `tg_session_tombstones`. |
 | Telegram Bot API | `api.telegram.org` | Delivers webhook updates to the Worker and receives messages/edits, recovery callback answers/details, and `setWebhook`/`deleteWebhook` calls from the Worker. |
 | Relay connector helper | [`connectors/custom.telegram-relay/bin/relay.py`](../connectors/custom.telegram-relay/bin/relay.py) | Calls the Worker with the stored relay credential (`Authorization: Bearer`). Subcommands: `doctor`, `claim`, `renew`, `ack`, `fail`, `status`, `trace`, `action-set`, `actions`, `cache`, `outbound text`, `outbound edit`, `outbound-status`, `markdown`, `wake-key`, `wake-key-clear`, `sync-sessions`, `sessions`, `sync-pending`, `pending`, `queue`, `setup`, `teardown`. |
-| Telegram bot connector helper | [`connectors/custom.telegram-bot/bin/telegram_bot.py`](../connectors/custom.telegram-bot/bin/telegram_bot.py) | Calls arbitrary Bot API methods, uploads files, and downloads files. Media (photos, documents, voice, audio, video) stays on this connector in v1.2. |
+| Telegram bot connector helper | [`connectors/custom.telegram-bot/bin/telegram_bot.py`](../connectors/custom.telegram-bot/bin/telegram_bot.py) | Calls arbitrary Bot API methods, uploads files, and downloads files. Media (photos, documents, voice, audio, video) stays on this connector. |
 | Muse skill | [`skill/telegram_bot_control/SKILL.md`](../skill/telegram_bot_control/SKILL.md) | Operating rules: owner lock, claim/ack/fail, outbound usage, pause mirroring, confirmations, cache, chat and group management. |
 | Scheduled job | [`templates/scheduled-job.md`](../templates/scheduled-job.md) | Muse's relay-mode job body that calls `claim`, renews long leases, uses the action ledger, handles updates, edits cards / sends scheduled text through outbound, and acks with the claim token. Runs every minute by default, or every 15 minutes as an opt-in hook-mode backstop. |
 | Wake hook template (opt-in) | [`templates/muse-queue-wake.sh`](../templates/muse-queue-wake.sh) | Optional Phase 2 Muse hook script: polls `POST /wake-check` every 5 seconds, applies local burst damping, and emits the runtime `wake` or `silent` signal. Off by default. |
@@ -148,7 +148,7 @@ stateDiagram-v2
   `claimed_at`, `first_claimed_at = COALESCE(first_claimed_at, now)`,
   `lease_expires_at = now + CLAIM_LEASE_SECONDS`, increments `attempts`, and
   clears `next_attempt_at`. Two concurrent claims cannot receive the same row.
-- `POST /renew` (v1.2) extends `lease_expires_at` for claimed rows matching the
+- `POST /renew` extends `lease_expires_at` for claimed rows matching the
   supplied `claim_token` (optionally restricted to up to 100 keys; otherwise up
   to 100 claimed rows for that token). It returns per-key `renewed`/`rejected`
   results and never renews a row reclaimed by another token.
@@ -206,21 +206,21 @@ multiplier, capped at 3600 seconds.
 | `dead` | Permanent or capped failure; `dead_at` set, structured `error` stored. |
 | `superseded` | An older pending edit on the same card was replaced by a newer edit. Terminal. |
 | `uncertain` | A `text` send hit a network/timeout ambiguity and was not retried automatically; `error.code = ambiguous_send`. Surfaced in `/status` and `GET /outbound`. |
-| `discarded` | Owner explicitly discarded a dead/uncertain item via recovery callback (v1.2); `discarded_at` set, purged with delivered/superseded under `RETENTION_DAYS`. |
+| `discarded` | Owner explicitly discarded a dead/uncertain item via recovery callback; `discarded_at` set, purged with delivered/superseded under `RETENTION_DAYS`. |
 
-- Callers may create only `type: "text"` and `type: "edit"` in v1.1/v1.2. Media
+- Callers may create only `type: "text"` and `type: "edit"`. Media
   types return `400` with error code `media_via_connector`; media is sent via
   the Telegram bot connector. The schema already carries media columns
   (`payload_ref`, `sha256`, `size`, `mime`, `caption`) so R2 delivery could be
   added later without a migration.
-- v1.2 adds optional `send_at` (ISO datetime string) for `text` items. The Worker
+- The relay supports optional `send_at` (ISO datetime string) for `text` items. The Worker
   stores it in `scheduled_for` and sets `next_attempt_at = send_at`; the
   immediate `POST /outbound` attempt is skipped until due, and the one-minute
   cron `deliverDueOutbound` delivers it while Muse may be offline. `send_at` on
   an edit returns `400 send_at_not_supported`; invalid values return
   `400 invalid_send_at`. The outbound item JSON exposes `scheduled_for`,
   `next_attempt_at`, and `discarded_at`.
-- v1.2 derives `correlation_id = u:<update_id>` automatically when the
+- The relay derives `correlation_id = u:<update_id>` automatically when the
   idempotency key starts with `u:<update_id>:` and no explicit correlation ID is
   supplied. This links queue rows to outbound items for `GET /trace`.
 - Every edit derives `supersede_key = card:<chat_id>:<message_id>` (callers
@@ -349,8 +349,8 @@ handler runs `runMaintenance(env)` in this order:
    `received_at` at least `STALE_AFTER_SECONDS` old). Skipped globally while
    `resumed_at` is within the stale window.
 7. Enqueue dead card notices for up to `MAINTENANCE_CANDIDATE_LIMIT = 4` `dead`
-   rows with a non-null `ack_message_id` and `dead_notified_at IS NULL`; v1.2
-   attaches Retry/Details/Discard inline buttons (`rq:*`).
+   rows with a non-null `ack_message_id` and `dead_notified_at IS NULL`;
+   it attaches Retry/Details/Discard inline buttons (`rq:*`).
 8. Enqueue outbound recovery notices for up to `MAINTENANCE_CANDIDATE_LIMIT = 4`
    `dead`/`uncertain` outbound rows with `recovery_notified_at IS NULL` and
    `origin != 'recovery'`; each is a new `origin='recovery'` text item with
@@ -387,7 +387,7 @@ the first request after deployment; no manual SQL is needed.
 
 Settings keys in use: `db_schema_version` (`"1"`), `queue_dead_at_v1` (`"1"`,
 migration marker for already-v1 databases that predate `queue.dead_at`),
-`relay_v12_ready` (`"1"` marker for the v1.2 columns/table), `paused`
+`relay_v12_ready` (`"1"` legacy marker for the added columns/table), `paused`
 (`"1"`/`"0"`), `paused_since`, `paused_notice_sent` (`"1"`/`"0"`), `resumed_at`,
 `cron_last_run_at` (last Worker cron heartbeat), `wake_key_hash` (64 lowercase
 hex SHA-256 of the optional wake key, written by `POST /wake-key` and cleared by
@@ -406,7 +406,7 @@ hex SHA-256 of the optional wake key, written by `POST /wake-key` and cleared by
 | `status` | TEXT NOT NULL DEFAULT `'pending'` | `pending` / `claimed` / `done` / `dead`. |
 | `claim_token` | TEXT | Current/last claim token; retained on `done` and `dead`, cleared on returned `pending`. |
 | `claimed_at` | TEXT | Last claim time. |
-| `first_claimed_at` | TEXT | First claim time; retained for pickup-latency metrics (v1.2). |
+| `first_claimed_at` | TEXT | First claim time; retained for pickup-latency metrics. |
 | `lease_expires_at` | TEXT | Claim lease expiry; extended by `POST /renew`. |
 | `attempts` | INTEGER NOT NULL DEFAULT 0 | Incremented on each claim. |
 | `next_attempt_at` | TEXT | Earliest retry time for `pending`. |
@@ -427,14 +427,14 @@ hex SHA-256 of the optional wake key, written by `POST /wake-key` and cleared by
 | `id` | TEXT PRIMARY KEY | UUID. |
 | `idempotency_key` | TEXT NOT NULL UNIQUE | Duplicate requests return the existing row. |
 | `correlation_id` | TEXT | Optional caller-supplied correlation id. |
-| `type` | TEXT NOT NULL | `text` or `edit` accepted in v1.2; media types are schema placeholders. |
+| `type` | TEXT NOT NULL | `text` or `edit`; media types are schema placeholders. |
 | `chat_id` | TEXT | Defaults to `OWNER_ID` when omitted. |
 | `text` | TEXT | Message or edit text (1–4096 chars). |
 | `message_id` | INTEGER | Edit target. |
 | `parse_mode` | TEXT DEFAULT `'HTML'` | Null disables parse mode. |
 | `reply_markup` | TEXT | JSON string. |
 | `reply_to_message_id` | INTEGER | Text replies only. |
-| `payload_ref`, `sha256`, `size`, `mime`, `caption` | TEXT/INTEGER | Media-ready columns; unused in v1.2. |
+| `payload_ref`, `sha256`, `size`, `mime`, `caption` | TEXT/INTEGER | Media-ready columns; unused. |
 | `status` | TEXT NOT NULL DEFAULT `'pending'` | `pending` / `delivered` / `dead` / `superseded` / `uncertain` / `discarded`. |
 | `outcome` | TEXT | `delivered` or `already_applied` when delivered. |
 | `origin` | TEXT NOT NULL DEFAULT `'api'` | `api` or `sweeper`. |
@@ -445,11 +445,11 @@ hex SHA-256 of the optional wake key, written by `POST /wake-key` and cleared by
 | `error` | TEXT | Structured JSON error; `retryable:false` when dead-lettered by a permanent Telegram classification or attempt cap. |
 | `telegram_message_id` | INTEGER | Returned message id when sent. |
 | `created_at`, `updated_at`, `delivered_at`, `dead_at` | TEXT | Timestamps. |
-| `scheduled_for` | TEXT | Original v1.2 `send_at` value, if scheduled. |
-| `recovery_notified_at` | TEXT | When a recovery notice was enqueued for a dead/uncertain item (v1.2). |
-| `discarded_at` | TEXT | When the owner discarded the item (v1.2). |
+| `scheduled_for` | TEXT | Original `send_at` value, if scheduled. |
+| `recovery_notified_at` | TEXT | When a recovery notice was enqueued for a dead/uncertain item. |
+| `discarded_at` | TEXT | When the owner discarded the item. |
 
-`actions` (v1.2 action ledger):
+`actions` (action ledger):
 
 | Column | Type | Notes |
 | --- | --- | --- |
@@ -488,7 +488,7 @@ CREATE INDEX IF NOT EXISTS idx_outbound_supersede ON outbound(supersede_key, sta
 - Fresh databases get full `queue`, `outbound` (with `scheduled_for`,
   `recovery_notified_at`, `discarded_at`), `actions`, and `cache` schemas,
   indexes, and all markers set.
-- Already-migrated v1.1 databases (`db_schema_version = "1"`) take a fast path:
+- Already-migrated legacy databases (`db_schema_version = "1"`) take a fast path:
   they first apply the `queue.dead_at` migration if needed, then when
   `relay_v12_ready` is not `"1"` run `migrateV12` (add `queue.first_claimed_at`,
   the new `outbound` columns, `actions` table/indexes) and set the marker.
@@ -528,20 +528,20 @@ Auth model:
 | Method and path | Auth | Purpose |
 | --- | --- | --- |
 | `GET /health` | none | Minimal health check: `{ok, service, schema_version, worker_version}`. |
-| `GET /doctor` | Bearer | v1.2 health checklist: secret presence only, owner lock, schema/migration, cron heartbeat, Telegram bot identity, webhook URL, bot commands, plus manual `/menu` steps. Always HTTP 200 with `ok` and `checks`; no secret values. |
-| `POST /telegram` | Telegram secret header | Webhook intake: owner lock, atomic `tg_seen` claim for private updates, fast path, queue insert/dedupe, instant ack/cache, pause handling and notices. Owner-private deterministic actions are fast-pathed and never queued (except structured intents and actions held while paused); legacy/fallback owner updates are queued exactly once. v1.2 owner-private recovery callbacks (`rq:*`/`ro:*`) are handled immediately before queue insertion and work while paused; they are never queued. Non-owner private senders get "This is a private bot." and are never queued. |
+| `GET /doctor` | Bearer | Health checklist: secret presence only, owner lock, schema/migration, cron heartbeat, Telegram bot identity, webhook URL, bot commands, plus manual `/menu` steps. Always HTTP 200 with `ok` and `checks`; no secret values. |
+| `POST /telegram` | Telegram secret header | Webhook intake: owner lock, atomic `tg_seen` claim for private updates, fast path, queue insert/dedupe, instant ack/cache, pause handling and notices. Owner-private deterministic actions are fast-pathed and never queued (except structured intents and actions held while paused); legacy/fallback owner updates are queued exactly once. Owner-private recovery callbacks (`rq:*`/`ro:*`) are handled immediately before queue insertion and work while paused; they are never queued. Non-owner private senders get "This is a private bot." and are never queued. |
 | `POST /setup` | Bearer | Calls Telegram `setWebhook` to `${origin}/telegram` with the secret and allowed updates; returns Telegram's response fields with `schema_version:1` added (or `{ok:false, schema_version:1}` if Telegram returns no object body). |
 | `POST /teardown` | Bearer | Calls Telegram `deleteWebhook`; returns Telegram's response fields with `schema_version:1` added (or `{ok:false, schema_version:1}` if Telegram returns no object body). |
 | `GET /queue` | Bearer | Diagnostics only. Returns non-done items (all statuses with `?include_done=1`), ordered by `update_id`, limit 100, with `key`, `update`, `ack_message_id`, `received_at`, `status`, `attempts`, and timestamps/errors. Not used by the scheduled job. |
 | `POST /claim` | Bearer | Lease pending items. Optional `{limit?: 1..100}` (default 25). Reaps expired leases; honors pause filter; sets `first_claimed_at` on first claim; returns `schema_version`, `claim_token`, `lease_expires_at`, `items`. `503 pause_state_unavailable` on pause-flag read failure. |
-| `POST /renew` | Bearer | v1.2: body `{claim_token, keys?}`. Extends `lease_expires_at = now + CLAIM_LEASE_SECONDS` for matching claimed rows (1–100 keys, or up to 100 claimed rows for the token when keys omitted). Returns `{schema_version, ok:true, lease_expires_at, renewed, rejected}`; stale tokens get `wrong_lease`. |
-| `GET /trace?key=u:<id>` | Bearer | v1.2 diagnostic: queue row, correlated outbound items (`correlation_id` or `u:<id>:` key prefix), action-ledger rows, and ordered timeline events. Invalid key → 400 `invalid_key`. |
-| `POST /action` | Bearer | v1.2 action ledger upsert `{update_id, action_key, status, detail?}`; status in `started`/`succeeded`/`failed`/`unknown`; returns `{schema_version, ok:true, action}`. |
-| `GET /actions?update_id=N[&action_key=K]` | Bearer | v1.2 action ledger list for an update (optionally one key); returns `{schema_version, ok:true, actions}`. |
+| `POST /renew` | Bearer | Body `{claim_token, keys?}`. Extends `lease_expires_at = now + CLAIM_LEASE_SECONDS` for matching claimed rows (1–100 keys, or up to 100 claimed rows for the token when keys omitted). Returns `{schema_version, ok:true, lease_expires_at, renewed, rejected}`; stale tokens get `wrong_lease`. |
+| `GET /trace?key=u:<id>` | Bearer | Diagnostic: queue row, correlated outbound items (`correlation_id` or `u:<id>:` key prefix), action-ledger rows, and ordered timeline events. Invalid key → 400 `invalid_key`. |
+| `POST /action` | Bearer | Action ledger upsert `{update_id, action_key, status, detail?}`; status in `started`/`succeeded`/`failed`/`unknown`; returns `{schema_version, ok:true, action}`. |
+| `GET /actions?update_id=N[&action_key=K]` | Bearer | Action ledger list for an update (optionally one key); returns `{schema_version, ok:true, actions}`. |
 | `POST /ack` | Bearer | Body `{keys: [1..100], claim_token}`. Fenced transition to `done`; HTTP 200 per-key results (`acknowledged`, `already_done`, `rejected`, `results`). Malformed body → 400. |
 | `POST /fail` | Bearer | Body `{keys, claim_token, error:{code, message, retryable?, retry_after?}}`. Fenced retry/dead decision; HTTP 200 per-key results (`retried`, `dead`, `rejected`, `results`). `retryable` must be boolean if present; permanent allowlist governs dead-lettering. Malformed body → 400. |
 | `POST /cache` | Bearer | Body `{key, text, reply_markup?, ttl_seconds?}`; upserts cache with `expires_at = now + ttl_seconds`. Response `{schema_version, ok:true, expires_at}`; invalid payload → 400. |
-| `POST /outbound` | Bearer | Body with `idempotency_key` (≤200 chars), `type` (`text`/`edit`), `text` (1–4096), optional `chat_id`, `parse_mode`, `reply_markup`, `reply_to_message_id`, `correlation_id`, `message_id` (required for edit), and v1.2 text-only `send_at` (ISO string). Inserts, supersedes older pending edits, attempts immediate delivery when due, returns `{schema_version, ok:true, duplicate, item}`. Media types → 400 `media_via_connector`; `send_at` on edit → 400 `send_at_not_supported`; bad date → 400 `invalid_send_at`. Auto-derives `correlation_id = u:<id>` from `u:<id>:` idempotency keys. |
+| `POST /outbound` | Bearer | Body with `idempotency_key` (≤200 chars), `type` (`text`/`edit`), `text` (1–4096), optional `chat_id`, `parse_mode`, `reply_markup`, `reply_to_message_id`, `correlation_id`, `message_id` (required for edit), and text-only `send_at` (ISO string). Inserts, supersedes older pending edits, attempts immediate delivery when due, returns `{schema_version, ok:true, duplicate, item}`. Media types → 400 `media_via_connector`; `send_at` on edit → 400 `send_at_not_supported`; bad date → 400 `invalid_send_at`. Auto-derives `correlation_id = u:<id>` from `u:<id>:` idempotency keys. |
 | `GET /outbound?idempotency_key=...` | Bearer | Returns `{schema_version, ok:true, item}` or 404 `not_found`; missing/too-long key → 400 `invalid_idempotency_key`. |
 | `GET /status` | Bearer | Operational summary without message text: `worker_version`; `now`; `queue` counts (`pending`, `claimed`, `dead`, `done_retained`, `oldest_pending_age_seconds`, `due_retries`, `stale_notified`, `pickup_latency_seconds {avg,max,samples}`, up to 10 `dead_items`); `pause` (`paused`, `paused_since`, `held`); `outbound` counts (`pending`, `delivered`, `dead`, `superseded`, `uncertain`, `discarded`, `due_retries`, up to 10 recent dead/uncertain `dead_items`); `actions` counts (`started`, `succeeded`, `failed`, `unknown`); `cache` (`keys`, `expired`); `wake` (`key_registered` from the stored wake key hash, `last_wake_at` from `MAX(queue.wake_at)`); `cron` (`last_run_at`, `age_seconds`, `stale` at 180 s). Queue dead items have `{key, dead_at, error, attempts}` and outbound dead items have `{idempotency_key, dead_at, error, attempts}`; the queue item's parsed error is exposed as `error` (not `last_error`), matching the implementation and plan. |
 | `GET/POST /sync/sessions` | Bearer | Fast-path session registry sync. `GET` returns `{schema_version, ok, synced, version, active_id, next_number, sessions}` (or `synced:false`). `POST` validates a non-empty array (≤500) of unique `{id: sN, number, title, created_at?, updated_at?, archived?}` and optional `active_id`/`next_number`. By default it merges safely: newer `updated_at` wins, Worker-only sessions are kept, Worker tombstones block stale resurrection, and a newer active session is preserved unless the incoming active session is newer. `replace: true` performs an explicit authoritative replace. All writes are one D1 batch. Invalid input → 400 `invalid_sessions`. |
@@ -607,7 +607,7 @@ CLI helper mapping (`connectors/custom.telegram-relay/bin/relay.py`):
 | `pending [--write] [--file PATH]` | `GET /sync/pending`; `--write` mirrors `actions` atomically while preserving local `awaiting`/`notified_approval_ids` |
 | `setup`, `teardown` | `POST /setup`, `POST /teardown` |
 
-The helper sends `User-Agent: Muse-Telegram-Relay/1.2`, refuses redirects,
+The helper sends `User-Agent: Muse-Telegram-Relay/1.0`, refuses redirects,
 attaches the bearer surrogate from the credential helper, URL-encodes query
 values, and prints JSON (HTTP errors print `{ok:false, status, error}` and exit
 nonzero). The wake hook script does not use this helper or its credentials; it
@@ -651,7 +651,7 @@ Honest expectations; the Worker cannot shorten Muse's own wake/trigger time.
 | Stage | Typical | Notes |
 | --- | --- | --- |
 | Webhook → immediate ack / cached screen | < 1 s | Worker inline. |
-| Message → Muse pickup (no hook) | 0–60 s | One-minute scheduled run; default v1.2 mode. |
+| Message → Muse pickup (no hook) | 0–60 s | One-minute scheduled run; default mode. |
 | Message → Muse pickup (optional hook mode) | Single wake 20.97 s hook → done in Phase 0 (hook → start 8.40 s) | Phase 2 opt-in, off by default; default remains the one-minute job. 5 s hook poll plus Muse wake time; 5 wakes serialized with max hook → start 97.76 s, so the hook template damps bursts to one wake per `MUSE_WAKE_MIN_INTERVAL_SECS` (default 20 s) using local hook state. 5 s polling = 17,280 Worker requests/day (17.28% of the free 100,000/day quota) before other traffic. In hook mode the scheduled backstop runs every 15 minutes, so approval notices may be up to 15 minutes late. |
 | Agent thinking/tools | variable | The real bottleneck. |
 | Outbound text/edit delivery | < 1 s typical; retries on transient failure | Worker sends inline on POST `/outbound`; cron retries due items. |
@@ -838,14 +838,15 @@ No-go does not apply.
   `hooks.remove`, `relay.py wake-key-clear`, restore the one-minute schedule,
   optionally delete `wake.key` and the installed script. Security policy:
   `SECURITY.md` "Wake key exception". `relay.py doctor` and `relay.py status`
-  expose whether a wake key is registered; v1.2 still treats live hook
+  expose whether a wake key is registered; the relay still treats live hook
   verification as a real-Muse step and does not enable hook mode by default.
 
-## 13. v1.2 operations, traceability, recovery, and scheduling
+## 13. Operations, traceability, recovery, and scheduling
 
-v1.2 (`WORKER_VERSION = "1.2.0"`, API `schema_version` still `1`) is additive on
-the same free Worker + D1 deployment. No R2 binding, new service, or dependency
-is required. Migration marker `relay_v12_ready` upgrades v1.1 databases in place.
+The current Worker (`WORKER_VERSION = "1.0.0"`, API `schema_version` still `1`) runs
+on the same free Worker + D1 deployment. No R2 binding, new service, or
+dependency is required. Migration marker `relay_v12_ready` upgrades legacy
+databases in place.
 
 ### 13.1 Doctor and status
 

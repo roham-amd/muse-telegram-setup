@@ -2,7 +2,7 @@
 
 - Status: Accepted
 - Date: 2026-12-22
-- Deciders: repo maintainer and v1.1 design review
+- Deciders: repo maintainer and initial design review
 - Architecture: [`docs/ARCHITECTURE.md`](../ARCHITECTURE.md)
 - Alternatives: [`docs/ALTERNATIVES.md`](../ALTERNATIVES.md)
 
@@ -25,8 +25,8 @@ second long-running service, and it loses the repo's portability and
 VM-replacement resilience.
 
 Constraints: stay deployable by pasting one ES module into the Cloudflare
-dashboard; no runtime dependencies; no R2 binding or Worker media uploads in
-v1.1; stay inside the Cloudflare free plan (100,000 Worker requests/day, 50
+dashboard; no runtime dependencies; no R2 binding or Worker media uploads;
+stay inside the Cloudflare free plan (100,000 Worker requests/day, 50
 subrequests per Worker request); keep the single-owner security model; no
 secrets in the repo, logs, or chat. Muse is triggered by a one-minute scheduled
 job today; the Worker cannot call into Muse, and the only possible faster
@@ -50,7 +50,7 @@ trigger is Muse's unverified hook mechanism.
    edit items go through the Worker with idempotency keys, delivery leases,
    retry/backoff, edit supersede keys, `already_applied` for the narrow
    "message is not modified" edit 400, and `uncertain` for ambiguous text sends.
-   Media stays on the Telegram bot connector in v1.1; the outbound schema
+   Media stays on the Telegram bot connector; the outbound schema
    already carries media columns so R2 could be added later without migration.
 4. **Make pause Worker-owned.** The Worker toggles `settings.paused` instantly
    on the owner's private `/pause` and `/resume` webhook updates, holds the
@@ -64,7 +64,7 @@ trigger is Muse's unverified hook mechanism.
    script template, and 15-minute backstop schedule. Otherwise keep the
    one-minute scheduled job and ship no enabled wake code.
 6. **Defer the local file-queue transport (P2).** Do not build a file-queue
-   transport in v1.1. Record it in `docs/ALTERNATIVES.md` as future work for
+   transport now. Record it in `docs/ALTERNATIVES.md` as future work for
    users who refuse Cloudflare, ideally behind the same event schema as a
    second transport in one product.
 7. **Run cron maintenance from `scheduled()`.** A one-minute Cloudflare Cron
@@ -128,11 +128,11 @@ trigger is Muse's unverified hook mechanism.
 
 ## Alternatives considered
 
-- **Local file queue with grammY bot + systemd + `queue-wake.sh`** — rejected
-  for v1.1; needs a shared always-on machine and a second long-running service,
+- **Local file queue with grammY bot + systemd + `queue-wake.sh`** — rejected;
+  needs a shared always-on machine and a second long-running service,
   and loses portability. Its queue engineering ideas were borrowed instead, and
   it remains future work behind the same event schema.
-- **R2 media bucket (option 2)** — rejected for v1.1; adds a binding, setup,
+- **R2 media bucket (option 2)** — rejected; adds a binding, setup,
   lifecycle, and memory concerns for speculative infrastructure. Media is
   generated while Muse is online anyway.
 - **Direct multipart relay through the Worker without storage (option 3)** —
@@ -143,6 +143,6 @@ trigger is Muse's unverified hook mechanism.
 - **Claim/release churn for pause (option B)** — rejected; `/resume` could be
   buried behind a backlog larger than the claim limit. Pause-filtered SQL keeps
   control commands claimable.
-- **Assume the Muse hook works and ship wake in v1.1** — rejected; hooks are
+- **Assume the Muse hook works and ship wake initially** — rejected; hooks are
   unverified and reported wake latency (3–4 minutes) could be worse than the
   one-minute job.

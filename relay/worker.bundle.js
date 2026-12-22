@@ -64,7 +64,7 @@ var SCREEN_LABELS = /* @__PURE__ */ new Map([
   ["\u25CF status", "status"]
 ]);
 var API_SCHEMA_VERSION = 1;
-var WORKER_VERSION = "1.2.0";
+var WORKER_VERSION = "1.0.0";
 var CRON_STALE_AFTER_SECONDS = 180;
 var ACTION_STATUSES = /* @__PURE__ */ new Set(["started", "succeeded", "failed", "unknown"]);
 var DEFAULTS = {
@@ -1546,7 +1546,7 @@ async function buildDoctor(env, origin) {
     ).all();
     const markers = new Map((markerRows.results ?? []).map((r) => [r.key, r.value]));
     schemaOk = markers.get("db_schema_version") === String(API_SCHEMA_VERSION) && markers.get("relay_v12_ready") === "1";
-    schemaDetail = `schema ${markers.get("db_schema_version") ?? "missing"}; v1.2 migration ${markers.get("relay_v12_ready") === "1" ? "ready" : "not ready"}`;
+    schemaDetail = `schema ${markers.get("db_schema_version") ?? "missing"}; migration ${markers.get("relay_v12_ready") === "1" ? "ready" : "not ready"}`;
     const lastRun = await getSetting(env, "cron_last_run_at");
     if (!lastRun) {
       cronOk = false;
