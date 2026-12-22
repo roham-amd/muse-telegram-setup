@@ -1,4 +1,5 @@
 {
   "actions": {},
-  "notified_approval_ids": []
+  "notified_approval_ids": [],
+  "awaiting": null
 }

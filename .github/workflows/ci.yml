@@ -34,6 +34,7 @@ jobs:
         run: |
           python -m py_compile connectors/custom.telegram-bot/bin/telegram_bot.py
           python -m py_compile connectors/custom.telegram-relay/bin/relay.py
+          python -m py_compile templates/sessions.py
 
       - name: Run Python unit tests
         run: python -m unittest discover -s tests/python -v
