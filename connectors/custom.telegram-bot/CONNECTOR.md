@@ -63,7 +63,9 @@ python3 ~/workspace/custom-connectors/custom.telegram-bot/bin/telegram_bot.py ca
 
 ## Upload a file
 
-- Use `upload` for methods such as `sendPhoto`, `sendDocument`, `sendAudio`, `sendVideo`, and `sendVoice`. This operation is untested.
+- Use `upload` for methods such as `sendPhoto`, `sendDocument`, `sendAudio`, `sendVideo`, and `sendVoice`.
+
+- The helper builds an in-memory multipart/form-data body, sanitizes the local filename in the `Content-Disposition` header by replacing quotes and line breaks with `_`, and keeps the credential surrogate unquoted. The offline test suite uploads a 49 MiB file and verifies that the body contains every byte of the file, the filename header, and the closing multipart boundary. Telegram's Bot API accepts multipart uploads up to 50 MB, so 49 MiB stays under that cap.
 
 ```text
 python3 ~/workspace/custom-connectors/custom.telegram-bot/bin/telegram_bot.py upload sendDocument --field document --file ~/workspace/example.pdf --params '{"chat_id": 123456789}'
@@ -71,11 +73,42 @@ python3 ~/workspace/custom-connectors/custom.telegram-bot/bin/telegram_bot.py up
 
 ## Download a file
 
-- Use `download` with a Telegram `file_id` from an incoming message. This operation is untested.
+- Use `download` with a Telegram `file_id` from an incoming message. The helper percent-encodes each path segment of the `file_path` returned by `getFile`, refuses `..` segments, and keeps the credential surrogate unquoted.
+
+- Telegram's Bot API can download files only up to 20 MB through `getFile`, a lower cap than the 50 MB upload limit. Larger files are rejected by Telegram even if the upload succeeded.
 
 ```text
 python3 ~/workspace/custom-connectors/custom.telegram-bot/bin/telegram_bot.py download <file_id> ~/workspace/telegram-bot/downloads/file.bin
 ```
+
+## Live upload and download verification
+
+- Live verification with the real bot is pending user/Muse verification. The offline tests cover multipart construction and download byte writing, but they replace `dynamic_credentials` with a fake and cannot exercise Muse's credential swap. Do not paste a token into chat or a command.
+
+1. Create a ~49 MiB test file and note its byte count:
+
+```text
+python3 -c "open('/tmp/upload-49mib.bin','wb').write(b'x' * (49 * 1024 * 1024))"
+```
+
+2. Upload it as a document and record the returned `file_id`:
+
+```text
+python3 ~/workspace/custom-connectors/custom.telegram-bot/bin/telegram_bot.py upload sendDocument --field document --file /tmp/upload-49mib.bin --params '{"chat_id": <CHAT_ID>}'
+```
+
+3. Download a returned `file_id` and verify the bytes. Use a document at or under the 20 MB Telegram download cap for the byte-for-byte check; attempting to download the ~49 MiB document should be recorded as a cap observation only.
+
+```text
+python3 ~/workspace/custom-connectors/custom.telegram-bot/bin/telegram_bot.py download <file_id> ~/workspace/telegram-bot/downloads/verified.bin
+python3 -c "import hashlib; print(hashlib.sha256(open('/workspace/telegram-bot/downloads/verified.bin','rb').read()).hexdigest())"
+```
+
+4. Record the date, file sizes, download result, and any observed limits in this section. Never record tokens.
+
+- Offline verification on 2026-12-22: `python -m unittest discover -s tests/python -v` passed 4 tests, including a 49 MiB multipart upload check and a quoted-path download check.
+
+- Live verification: pending user/Muse verification. Date: pending. Result: pending.
 
 ## Recover from errors
 

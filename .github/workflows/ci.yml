@@ -35,6 +35,9 @@ jobs:
           python -m py_compile connectors/custom.telegram-bot/bin/telegram_bot.py
           python -m py_compile connectors/custom.telegram-relay/bin/relay.py
 
+      - name: Run Python unit tests
+        run: python -m unittest discover -s tests/python -v
+
       - name: Check Worker syntax
         run: node --input-type=module --check < relay/worker.js
 

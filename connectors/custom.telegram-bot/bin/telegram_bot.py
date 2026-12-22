@@ -13,6 +13,7 @@ import re
 import sys
 import urllib.error
 import urllib.request
+from urllib.parse import quote
 import uuid
 
 sys.path.insert(0, "/opt/muse/skills/custom-connector-setup/bin")
@@ -48,12 +49,18 @@ def api_url(method):
     return url_with_surrogate(f"https://{HOST}/bot{{}}/{method}")
 
 
+def safe_upload_filename(path):
+    name = os.path.basename(path)
+    return re.sub(r'[\r\n"]', "_", name)
+
+
 def file_url(file_path):
     # file_path comes from Telegram's getFile result.
-    safe = file_path.lstrip("/")
-    if ".." in safe.split("/"):
+    segments = [segment for segment in file_path.lstrip("/").split("/") if segment]
+    if ".." in segments:
         raise SystemExit("invalid file_path from Telegram")
-    return url_with_surrogate(f"https://{HOST}/file/bot{{}}/{safe}")
+    encoded = "/".join(quote(segment, safe="") for segment in segments)
+    return url_with_surrogate(f"https://{HOST}/file/bot{{}}/{encoded}")
 
 
 def open_request(request, timeout=60):
@@ -114,7 +121,7 @@ def cmd_upload(args):
         chunks.append(f'Content-Disposition: form-data; name="{key}"\r\n\r\n'.encode())
         chunks.append((value if isinstance(value, str) else json.dumps(value)).encode())
         chunks.append(b"\r\n")
-    filename = os.path.basename(path)
+    filename = safe_upload_filename(path)
     content_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
     chunks.append(f"--{boundary}\r\n".encode())
     chunks.append(
