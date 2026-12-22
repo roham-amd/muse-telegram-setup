@@ -74,6 +74,14 @@ def main():
     renew = sub.add_parser("renew")
     renew.add_argument("--token", required=True)
     renew.add_argument("keys", nargs="*")
+    action_set = sub.add_parser("action-set")
+    action_set.add_argument("--update-id", type=int, required=True)
+    action_set.add_argument("--key", required=True)
+    action_set.add_argument("--status", choices=["started", "succeeded", "failed", "unknown"], required=True)
+    action_set.add_argument("--detail", default=None)
+    actions_cmd = sub.add_parser("actions")
+    actions_cmd.add_argument("--update-id", type=int, required=True)
+    actions_cmd.add_argument("--key", default=None)
     cache = sub.add_parser("cache")
     cache.add_argument("key")
     cache.add_argument("--text", required=True)
@@ -123,6 +131,20 @@ def main():
         if args.keys:
             payload["keys"] = args.keys
         request("POST", "/renew", payload)
+    elif args.command == "action-set":
+        payload = {
+            "update_id": args.update_id,
+            "action_key": args.key,
+            "status": args.status,
+        }
+        if args.detail is not None:
+            payload["detail"] = args.detail
+        request("POST", "/action", payload)
+    elif args.command == "actions":
+        path = "/actions?update_id=" + urllib.parse.quote(str(args.update_id))
+        if args.key is not None:
+            path += "&action_key=" + urllib.parse.quote(args.key)
+        request("GET", path)
     elif args.command == "cache":
         payload = {"key": args.key, "text": args.text}
         if args.reply_markup is not None:

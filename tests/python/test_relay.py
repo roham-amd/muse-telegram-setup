@@ -233,6 +233,42 @@ class RelayCliTests(unittest.TestCase):
             {"claim_token": "tok"},
         )
 
+    def test_action_set_with_detail(self):
+        self.assert_single_request(
+            ["action-set", "--update-id", "7", "--key", "send-email",
+             "--status", "succeeded", "--detail", "msg-1"],
+            "/action",
+            "POST",
+            {
+                "update_id": 7,
+                "action_key": "send-email",
+                "status": "succeeded",
+                "detail": "msg-1",
+            },
+        )
+
+    def test_action_set_without_detail(self):
+        self.assert_single_request(
+            ["action-set", "--update-id", "7", "--key", "send-email", "--status", "started"],
+            "/action",
+            "POST",
+            {"update_id": 7, "action_key": "send-email", "status": "started"},
+        )
+
+    def test_actions_filters(self):
+        self.assert_single_request(
+            ["actions", "--update-id", "7", "--key", "a b"],
+            "/actions?update_id=7&action_key=a%20b",
+            "GET",
+            None,
+        )
+        self.assert_single_request(
+            ["actions", "--update-id", "7"],
+            "/actions?update_id=7",
+            "GET",
+            None,
+        )
+
     def test_queue_still_works(self):
         self.assert_single_request(["queue"], "/queue", "GET", None)
 
@@ -292,11 +328,26 @@ class RelayCliTests(unittest.TestCase):
 
     def test_non_object_error_exits_before_http(self):
         opener = FakeOpener([])
+        stderr = io.StringIO()
         with mock.patch.object(urllib.request, "build_opener", return_value=opener), \
                 mock.patch.object(sys, "argv", [
                     "relay.py", "fail", "--token", "tok", "--error", "[]", "u:1",
                 ]), \
-                contextlib.redirect_stderr(io.StringIO()):
+                contextlib.redirect_stderr(stderr):
+            with self.assertRaises(SystemExit) as raised:
+                relay.main()
+        self.assertNotEqual(raised.exception.code, 0)
+        self.assertEqual(opener.requests, [])
+
+    def test_invalid_action_status_exits_before_http(self):
+        opener = FakeOpener([])
+        stderr = io.StringIO()
+        with mock.patch.object(urllib.request, "build_opener", return_value=opener), \
+                mock.patch.object(sys, "argv", [
+                    "relay.py", "action-set", "--update-id", "7", "--key", "k",
+                    "--status", "done",
+                ]), \
+                contextlib.redirect_stderr(stderr):
             with self.assertRaises(SystemExit) as raised:
                 relay.main()
         self.assertNotEqual(raised.exception.code, 0)

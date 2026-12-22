@@ -1112,7 +1112,7 @@ async function purgeRetention(env, nowIso, nowMs, { retentionDays, deadRetention
       "DELETE FROM queue WHERE status = 'dead' AND dead_at IS NOT NULL AND dead_at <= ?"
     ).bind(deadCutoff),
     env.DB.prepare(
-      "DELETE FROM outbound WHERE status IN ('delivered', 'superseded') AND updated_at <= ?"
+      "DELETE FROM outbound WHERE status IN ('delivered', 'superseded', 'discarded') AND updated_at <= ?"
     ).bind(retentionCutoff),
     env.DB.prepare(
       "DELETE FROM outbound WHERE status IN ('dead', 'uncertain') AND updated_at <= ?"
@@ -1120,6 +1120,9 @@ async function purgeRetention(env, nowIso, nowMs, { retentionDays, deadRetention
     env.DB.prepare(
       "DELETE FROM cache WHERE expires_at IS NOT NULL AND expires_at <= ?"
     ).bind(nowIso),
+    env.DB.prepare(
+      "DELETE FROM actions WHERE updated_at <= ?"
+    ).bind(deadCutoff),
   ]);
 }
 
@@ -1623,6 +1626,70 @@ export default {
       await deleteSetting(env, "wake_key_hash");
       await deleteSetting(env, "wake_key_updated_at");
       return Response.json({ schema_version: API_SCHEMA_VERSION, ok: true });
+    }
+    if (req.method === "POST" && url.pathname === "/action") {
+      await ensureSchema(env);
+      const parsedBody = await readJsonObjectBody(req);
+      if (!parsedBody.ok) return apiError(400, "invalid_body", "request body must be a JSON object");
+      const body = parsedBody.body;
+      if (!Number.isSafeInteger(body.update_id) || body.update_id <= 0) {
+        return apiError(400, "invalid_update_id", "update_id must be a positive integer");
+      }
+      if (typeof body.action_key !== "string" || body.action_key.trim().length === 0 || body.action_key.length > 200) {
+        return apiError(400, "invalid_action_key", "action_key must be a non-empty string of at most 200 characters");
+      }
+      if (typeof body.status !== "string" || !ACTION_STATUSES.has(body.status)) {
+        return apiError(400, "invalid_action_status", "status must be started, succeeded, failed, or unknown");
+      }
+      let detail = null;
+      if (body.detail !== undefined && body.detail !== null) {
+        if (typeof body.detail !== "string" || body.detail.length > 2000) {
+          return apiError(400, "invalid_detail", "detail must be a string of at most 2000 characters");
+        }
+        detail = body.detail;
+      }
+      const nowIso = new Date().toISOString();
+      const saved = await env.DB.prepare(
+        `INSERT INTO actions (update_id, action_key, status, detail, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(update_id, action_key) DO UPDATE SET
+           status = excluded.status,
+           detail = excluded.detail,
+           updated_at = excluded.updated_at
+         RETURNING update_id, action_key, status, detail, created_at, updated_at`
+      ).bind(body.update_id, body.action_key, body.status, detail, nowIso, nowIso).all();
+      const row = saved?.results?.[0];
+      return Response.json({
+        schema_version: API_SCHEMA_VERSION,
+        ok: true,
+        action: actionJson(row),
+      });
+    }
+    if (req.method === "GET" && url.pathname === "/actions") {
+      await ensureSchema(env);
+      const updateRaw = url.searchParams.get("update_id");
+      if (typeof updateRaw !== "string" || !/^[1-9]\d*$/.test(updateRaw) || !Number.isSafeInteger(Number(updateRaw))) {
+        return apiError(400, "invalid_update_id", "update_id query parameter must be a positive integer");
+      }
+      const actionKey = url.searchParams.get("action_key");
+      if (actionKey !== null && (actionKey.length === 0 || actionKey.length > 200)) {
+        return apiError(400, "invalid_action_key", "action_key must be 1-200 characters");
+      }
+      const updateId = Number(updateRaw);
+      const { results } = actionKey === null
+        ? await env.DB.prepare(
+            `SELECT update_id, action_key, status, detail, created_at, updated_at
+             FROM actions WHERE update_id = ? ORDER BY updated_at ASC, action_key ASC LIMIT 200`
+          ).bind(updateId).all()
+        : await env.DB.prepare(
+            `SELECT update_id, action_key, status, detail, created_at, updated_at
+             FROM actions WHERE update_id = ? AND action_key = ? LIMIT 1`
+          ).bind(updateId, actionKey).all();
+      return Response.json({
+        schema_version: API_SCHEMA_VERSION,
+        ok: true,
+        actions: (results ?? []).map(actionJson),
+      });
     }
     if (req.method === "POST" && url.pathname === "/renew") {
       await ensureSchema(env);
