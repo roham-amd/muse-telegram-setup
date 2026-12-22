@@ -1,0 +1,279 @@
+"""Offline tests for the custom Telegram relay helper CLI."""
+
+import contextlib
+import importlib.util
+import io
+import json
+import sys
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+from _fakes import install_fake_credentials
+
+install_fake_credentials()
+
+RELAY_PATH = ROOT / "connectors" / "custom.telegram-relay" / "bin" / "relay.py"
+SPEC = importlib.util.spec_from_file_location("relay", RELAY_PATH)
+relay = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(relay)
+
+
+class FakeResponse:
+    def __init__(self, data):
+        self._data = data
+
+    def read(self):
+        return self._data
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+
+class FakeOpener:
+    def __init__(self, responses):
+        self.responses = list(responses)
+        self.requests = []
+
+    def open(self, request, timeout=None):
+        self.requests.append(request)
+        if not self.responses:
+            raise AssertionError(f"unexpected request: {request.full_url}")
+        return FakeResponse(self.responses.pop(0))
+
+
+def invoke(argv, response=b'{"ok": true}'):
+    opener = FakeOpener([response])
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+    with mock.patch.object(urllib.request, "build_opener", return_value=opener) as build_opener, \
+            mock.patch.object(sys, "argv", ["relay.py", *argv]), \
+            contextlib.redirect_stdout(stdout), \
+            contextlib.redirect_stderr(stderr):
+        relay.main()
+    return opener, stdout.getvalue(), stderr.getvalue(), build_opener
+
+
+def request_details(request):
+    header_items = request.header_items()
+    headers = {key.lower(): value for key, value in header_items}
+    body = json.loads(request.data.decode()) if request.data else None
+    return {
+        "url": request.full_url,
+        "method": request.get_method(),
+        "headers": headers,
+        "body": body,
+    }
+
+
+class RelayCliTests(unittest.TestCase):
+    def assert_single_request(self, argv, expected_url, expected_method, expected_body,
+                              response=b'{"ok": true}'):
+        opener, stdout, stderr, build_opener = invoke(argv, response)
+        self.assertEqual(len(opener.requests), 1)
+        details = request_details(opener.requests[0])
+        self.assertEqual(details["url"], "https://YOUR_WORKER_HOST" + expected_url)
+        self.assertEqual(details["method"], expected_method)
+        self.assertEqual(details["headers"]["user-agent"], "Muse-Telegram-Relay/1.1")
+        self.assertEqual(details["headers"]["content-type"], "application/json")
+        self.assertEqual(details["headers"]["authorization"], "Bearer hsurr:test")
+        self.assertEqual(details["body"], expected_body)
+        self.assertEqual(json.loads(stdout), json.loads(response))
+        self.assertEqual(stderr, "")
+        handlers = build_opener.call_args.args[0]
+        self.assertIsInstance(handlers, relay.NoRedirect)
+        return details
+
+    def test_claim_with_limit(self):
+        self.assert_single_request(
+            ["claim", "--limit", "5"],
+            "/claim",
+            "POST",
+            {"limit": 5},
+        )
+
+    def test_claim_without_limit_omits_limit(self):
+        self.assert_single_request(
+            ["claim"],
+            "/claim",
+            "POST",
+            {},
+        )
+
+    def test_ack_with_token_and_keys(self):
+        self.assert_single_request(
+            ["ack", "--token", "tok", "u:1", "u:2"],
+            "/ack",
+            "POST",
+            {"keys": ["u:1", "u:2"], "claim_token": "tok"},
+        )
+
+    def test_fail_with_token_error_and_keys(self):
+        self.assert_single_request(
+            ["fail", "--token", "tok", "--error", '{"code":"temporary","message":"x"}', "u:1"],
+            "/fail",
+            "POST",
+            {
+                "keys": ["u:1"],
+                "claim_token": "tok",
+                "error": {"code": "temporary", "message": "x"},
+            },
+        )
+
+    def test_status(self):
+        self.assert_single_request(
+            ["status"],
+            "/status",
+            "GET",
+            None,
+        )
+
+    def test_cache_with_ttl_and_html_text(self):
+        self.assert_single_request(
+            ["cache", "today", "--text", "<b>x</b>", "--ttl-seconds", "120"],
+            "/cache",
+            "POST",
+            {"key": "today", "text": "<b>x</b>", "ttl_seconds": 120},
+        )
+
+    def test_cache_with_reply_markup(self):
+        self.assert_single_request(
+            ["cache", "today", "--text", "x", "--reply-markup", '{"inline_keyboard":[]}'],
+            "/cache",
+            "POST",
+            {"key": "today", "text": "x", "reply_markup": {"inline_keyboard": []}},
+        )
+
+    def test_outbound_text(self):
+        self.assert_single_request(
+            ["outbound", "text", "--idempotency-key", "k", "--text", "hi",
+             "--reply-to-message-id", "9"],
+            "/outbound",
+            "POST",
+            {
+                "type": "text",
+                "idempotency_key": "k",
+                "text": "hi",
+                "reply_to_message_id": 9,
+            },
+        )
+
+    def test_outbound_text_optional_fields(self):
+        self.assert_single_request(
+            ["outbound", "text", "--idempotency-key", "k", "--text", "hi",
+             "--reply-markup", '{"remove_keyboard":true}', "--chat-id", "123",
+             "--correlation-id", "corr-1"],
+            "/outbound",
+            "POST",
+            {
+                "type": "text",
+                "idempotency_key": "k",
+                "text": "hi",
+                "reply_markup": {"remove_keyboard": True},
+                "chat_id": "123",
+                "correlation_id": "corr-1",
+            },
+        )
+
+    def test_outbound_edit(self):
+        self.assert_single_request(
+            ["outbound", "edit", "--idempotency-key", "e", "--message-id", "55",
+             "--text", "new"],
+            "/outbound",
+            "POST",
+            {
+                "type": "edit",
+                "idempotency_key": "e",
+                "message_id": 55,
+                "text": "new",
+            },
+        )
+
+    def test_outbound_status_url_encodes_query(self):
+        self.assert_single_request(
+            ["outbound-status", "a b"],
+            "/outbound?idempotency_key=a%20b",
+            "GET",
+            None,
+        )
+
+    def test_queue_still_works(self):
+        self.assert_single_request(["queue"], "/queue", "GET", None)
+
+    def test_setup_and_teardown_still_work(self):
+        self.assert_single_request(["setup"], "/setup", "POST", {})
+        self.assert_single_request(["teardown"], "/teardown", "POST", {})
+
+    def test_malformed_error_exits_before_http(self):
+        opener = FakeOpener([])
+        stderr = io.StringIO()
+        with mock.patch.object(urllib.request, "build_opener", return_value=opener), \
+                mock.patch.object(sys, "argv", [
+                    "relay.py", "fail", "--token", "tok", "--error", "{bad", "u:1",
+                ]), \
+                contextlib.redirect_stderr(stderr):
+            with self.assertRaises(SystemExit) as raised:
+                relay.main()
+        self.assertNotEqual(raised.exception.code, 0)
+        self.assertEqual(opener.requests, [])
+        self.assertIn("JSON", stderr.getvalue())
+
+    def test_non_object_error_exits_before_http(self):
+        opener = FakeOpener([])
+        with mock.patch.object(urllib.request, "build_opener", return_value=opener), \
+                mock.patch.object(sys, "argv", [
+                    "relay.py", "fail", "--token", "tok", "--error", "[]", "u:1",
+                ]), \
+                contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as raised:
+                relay.main()
+        self.assertNotEqual(raised.exception.code, 0)
+        self.assertEqual(opener.requests, [])
+
+    def test_malformed_reply_markup_exits_before_http(self):
+        opener = FakeOpener([])
+        with mock.patch.object(urllib.request, "build_opener", return_value=opener), \
+                mock.patch.object(sys, "argv", [
+                    "relay.py", "cache", "today", "--text", "x", "--reply-markup", "{bad",
+                ]), \
+                contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as raised:
+                relay.main()
+        self.assertNotEqual(raised.exception.code, 0)
+        self.assertEqual(opener.requests, [])
+
+    def test_http_error_prints_json_and_exits_one(self):
+        error = urllib.error.HTTPError(
+            "https://YOUR_WORKER_HOST/claim",
+            400,
+            "Bad Request",
+            hdrs=None,
+            fp=io.BytesIO(b'{"ok":false,"code":"invalid_limit"}'),
+        )
+        opener = mock.Mock()
+        opener.open.side_effect = error
+        stdout = io.StringIO()
+        with mock.patch.object(urllib.request, "build_opener", return_value=opener), \
+                mock.patch.object(sys, "argv", ["relay.py", "claim", "--limit", "0"]), \
+                contextlib.redirect_stdout(stdout):
+            with self.assertRaises(SystemExit) as raised:
+                relay.main()
+        self.assertEqual(raised.exception.code, 1)
+        output = json.loads(stdout.getvalue())
+        self.assertEqual(output["ok"], False)
+        self.assertEqual(output["status"], 400)
+        self.assertIn("invalid_limit", output["error"])
+
+
+if __name__ == "__main__":
+    unittest.main()
