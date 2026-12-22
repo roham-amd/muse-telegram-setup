@@ -85,3 +85,55 @@ test("GET /queue stays a read-only diagnostics view with auth", async (t) => {
   assert.equal(res.data.items[0].update.update_id, 30);
   assert.equal((await h.query("SELECT status FROM queue WHERE update_id=30"))[0].status, "pending");
 });
+
+test("100-key claim/ack/fail batches stay within D1's 100-parameter limit", async (t) => {
+  const h = createHarness(); t.after(() => h.close()); await h.ensureSchema();
+  const seed = (from, count) => {
+    for (let id = from; id < from + count; id++) {
+      h.exec(
+        "INSERT INTO queue (update_id, payload, received_at, status) VALUES (?, ?, ?, 'pending')",
+        id, JSON.stringify(upd(id)), new Date().toISOString()
+      );
+    }
+  };
+  const maxBound = { value: 0 };
+  const db = h.env.DB;
+  const originalPrepare = db.prepare.bind(db);
+  db.prepare = (sql) => {
+    const stmt = originalPrepare(sql);
+    const originalBind = stmt.bind.bind(stmt);
+    stmt.bind = (...params) => {
+      maxBound.value = Math.max(maxBound.value, params.length);
+      if (params.length > 100) {
+        throw new Error(`statement binds ${params.length} parameters (D1 limit is 100): ${sql.slice(0, 80)}`);
+      }
+      return originalBind(...params);
+    };
+    return stmt;
+  };
+  const keysFor = (from) => Array.from({ length: 100 }, (_, i) => `u:${from + i}`);
+
+  seed(1, 100);
+  const ackClaim = await h.api("POST", "/claim", { body: { limit: 100 } });
+  assert.equal(ackClaim.data.items.length, 100);
+  const ack = await h.api("POST", "/ack", { body: { keys: keysFor(1), claim_token: ackClaim.data.claim_token } });
+  assert.equal(ack.status, 200);
+  assert.equal(ack.data.acknowledged.length, 100);
+  assert.equal(ack.data.results.length, 100);
+  assert.equal(ack.data.rejected.length, 0);
+  assert.equal((await h.query("SELECT COUNT(*) n FROM queue WHERE status='done'"))[0].n, 100);
+
+  seed(101, 100);
+  const failClaim = await h.api("POST", "/claim", { body: { limit: 100 } });
+  assert.equal(failClaim.data.items.length, 100);
+  const fail = await h.api("POST", "/fail", { body: {
+    keys: keysFor(101), claim_token: failClaim.data.claim_token,
+    error: { code: "temporary", message: "retry" },
+  } });
+  assert.equal(fail.status, 200);
+  assert.equal(fail.data.retried.length, 100);
+  assert.equal(fail.data.results.length, 100);
+  assert.equal(fail.data.rejected.length, 0);
+  assert.equal((await h.query("SELECT COUNT(*) n FROM queue WHERE update_id BETWEEN 101 AND 200 AND status='pending'"))[0].n, 100);
+  assert.ok(maxBound.value <= 100);
+});

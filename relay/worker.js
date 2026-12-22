@@ -691,17 +691,18 @@ export default {
       let ackedIds = new Set();
       let rowsById = new Map();
       if (validIds.length > 0) {
-        const placeholders = validIds.map(() => "?").join(", ");
+        const idsJson = JSON.stringify(validIds);
         const updated = await env.DB.prepare(
           `UPDATE queue
            SET status = 'done', acked_at = ?, lease_expires_at = NULL
-           WHERE update_id IN (${placeholders}) AND status = 'claimed' AND claim_token = ?
+           WHERE update_id IN (SELECT value FROM json_each(?)) AND status = 'claimed' AND claim_token = ?
            RETURNING update_id`
-        ).bind(nowIso, ...validIds, claimToken).all();
+        ).bind(nowIso, idsJson, claimToken).all();
         ackedIds = new Set((updated.results ?? []).map(r => r.update_id));
         const selected = await env.DB.prepare(
-          `SELECT update_id, status, claim_token FROM queue WHERE update_id IN (${placeholders})`
-        ).bind(...validIds).all();
+          `SELECT update_id, status, claim_token FROM queue
+           WHERE update_id IN (SELECT value FROM json_each(?))`
+        ).bind(idsJson).all();
         rowsById = new Map((selected.results ?? []).map(r => [r.update_id, r]));
       }
       const results = [];
@@ -774,10 +775,11 @@ export default {
       const validIds = entries.filter(e => e.valid).map(e => e.id);
       let rowsById = new Map();
       if (validIds.length > 0) {
-        const placeholders = validIds.map(() => "?").join(", ");
+        const idsJson = JSON.stringify(validIds);
         const selected = await env.DB.prepare(
-          `SELECT update_id, status, claim_token, attempts FROM queue WHERE update_id IN (${placeholders})`
-        ).bind(...validIds).all();
+          `SELECT update_id, status, claim_token, attempts FROM queue
+           WHERE update_id IN (SELECT value FROM json_each(?))`
+        ).bind(idsJson).all();
         rowsById = new Map((selected.results ?? []).map(r => [r.update_id, r]));
       }
       const results = new Array(entries.length);
@@ -840,10 +842,10 @@ export default {
         });
         if (recheck.length > 0) {
           const ids = recheck.map(p => p.id);
-          const placeholders = ids.map(() => "?").join(", ");
           const fresh = await env.DB.prepare(
-            `SELECT update_id, status, claim_token FROM queue WHERE update_id IN (${placeholders})`
-          ).bind(...ids).all();
+            `SELECT update_id, status, claim_token FROM queue
+             WHERE update_id IN (SELECT value FROM json_each(?))`
+          ).bind(JSON.stringify(ids)).all();
           const freshById = new Map((fresh.results ?? []).map(r => [r.update_id, r]));
           for (const plan of recheck) {
             const cls = classifyFailRow(freshById.get(plan.id), claimToken);
