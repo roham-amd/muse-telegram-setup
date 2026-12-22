@@ -41,6 +41,9 @@ jobs:
       - name: Check Worker syntax
         run: node --input-type=module --check < relay/worker.js
 
+      - name: Run Worker tests
+        run: node --test tests/
+
       - name: Validate JSON files
         run: |
           python - <<'PY'

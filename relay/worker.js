@@ -28,13 +28,187 @@ function chatOf(u) {
     ?? u.my_chat_member?.chat ?? u.message_reaction?.chat ?? null;
 }
 
-async function ensureTable(env) {
+const API_SCHEMA_VERSION = 1;
+
+const DEFAULTS = {
+  CLAIM_LEASE_SECONDS: 1800,
+  MAX_ATTEMPTS: 3,
+  STALE_AFTER_SECONDS: 600,
+  RETENTION_DAYS: 7,
+  DEAD_RETENTION_DAYS: 30,
+  OUTBOUND_MAX_ATTEMPTS: 5,
+  WAKE_RETRY_SECONDS: 600,
+};
+
+export function cfg(env) {
+  const num = (name) => {
+    const raw = env?.[name];
+    if (raw === undefined || raw === null || raw === "") return DEFAULTS[name];
+    const n = Number(raw);
+    return Number.isFinite(n) && n > 0 ? n : DEFAULTS[name];
+  };
+  return {
+    claimLeaseSeconds: num("CLAIM_LEASE_SECONDS"),
+    maxAttempts: num("MAX_ATTEMPTS"),
+    staleAfterSeconds: num("STALE_AFTER_SECONDS"),
+    retentionDays: num("RETENTION_DAYS"),
+    deadRetentionDays: num("DEAD_RETENTION_DAYS"),
+    outboundMaxAttempts: num("OUTBOUND_MAX_ATTEMPTS"),
+    wakeRetrySeconds: num("WAKE_RETRY_SECONDS"),
+  };
+}
+
+async function getSetting(env, key) {
+  const row = await env.DB.prepare("SELECT value FROM settings WHERE key = ?").bind(key).first();
+  return row ? row.value : null;
+}
+
+async function setSetting(env, key, value, nowIso = new Date().toISOString()) {
   await env.DB.prepare(
-    "CREATE TABLE IF NOT EXISTS queue (update_id INTEGER PRIMARY KEY, payload TEXT NOT NULL, ack_message_id INTEGER, received_at TEXT NOT NULL)"
-  ).run();
+    "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at"
+  ).bind(key, String(value), nowIso).run();
+}
+
+async function deleteSetting(env, key) {
+  await env.DB.prepare("DELETE FROM settings WHERE key = ?").bind(key).run();
+}
+
+const QUEUE_COLUMN_DEFS = [
+  ["status", "TEXT NOT NULL DEFAULT 'pending'"],
+  ["claim_token", "TEXT"],
+  ["claimed_at", "TEXT"],
+  ["lease_expires_at", "TEXT"],
+  ["attempts", "INTEGER NOT NULL DEFAULT 0"],
+  ["next_attempt_at", "TEXT"],
+  ["last_error", "TEXT"],
+  ["acked_at", "TEXT"],
+  ["stale_notified_at", "TEXT"],
+  ["dead_notified_at", "TEXT"],
+  ["wake_at", "TEXT"],
+  ["sender_id", "INTEGER"],
+  ["chat_type", "TEXT"],
+  ["command", "TEXT"],
+];
+
+const CACHE_COLUMN_DEFS = [
+  ["expires_at", "TEXT"],
+];
+
+async function addMissingColumns(env, table, defs) {
+  const info = await env.DB.prepare(`PRAGMA table_info(${table})`).all();
+  const rows = info.results ?? [];
+  const existing = new Set(rows.map(r => r.name));
+  for (const [name, def] of defs) {
+    if (existing.has(name)) continue;
+    try {
+      await env.DB.prepare(`ALTER TABLE ${table} ADD COLUMN ${name} ${def}`).run();
+    } catch (err) {
+      if (!/duplicate column/i.test(String(err?.message ?? err))) throw err;
+    }
+  }
+}
+
+export async function ensureSchema(env) {
   await env.DB.prepare(
-    "CREATE TABLE IF NOT EXISTS cache (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)"
+    "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)"
   ).run();
+  if ((await getSetting(env, "db_schema_version")) === String(API_SCHEMA_VERSION)) return;
+
+  await env.DB.prepare(
+    `CREATE TABLE IF NOT EXISTS queue (
+      update_id INTEGER PRIMARY KEY,
+      payload TEXT NOT NULL,
+      ack_message_id INTEGER,
+      received_at TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending',
+      claim_token TEXT,
+      claimed_at TEXT,
+      lease_expires_at TEXT,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      next_attempt_at TEXT,
+      last_error TEXT,
+      acked_at TEXT,
+      stale_notified_at TEXT,
+      dead_notified_at TEXT,
+      wake_at TEXT,
+      sender_id INTEGER,
+      chat_type TEXT,
+      command TEXT
+    )`
+  ).run();
+
+  await env.DB.prepare(
+    `CREATE TABLE IF NOT EXISTS outbound (
+      id TEXT PRIMARY KEY,
+      idempotency_key TEXT NOT NULL UNIQUE,
+      correlation_id TEXT,
+      type TEXT NOT NULL,
+      chat_id TEXT,
+      text TEXT,
+      message_id INTEGER,
+      parse_mode TEXT DEFAULT 'HTML',
+      reply_markup TEXT,
+      reply_to_message_id INTEGER,
+      payload_ref TEXT,
+      sha256 TEXT,
+      size INTEGER,
+      mime TEXT,
+      caption TEXT,
+      status TEXT NOT NULL DEFAULT 'pending',
+      outcome TEXT,
+      origin TEXT NOT NULL DEFAULT 'api',
+      supersede_key TEXT,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      next_attempt_at TEXT,
+      claim_token TEXT,
+      claimed_at TEXT,
+      lease_expires_at TEXT,
+      error TEXT,
+      telegram_message_id INTEGER,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      delivered_at TEXT,
+      dead_at TEXT
+    )`
+  ).run();
+
+  await env.DB.prepare(
+    `CREATE TABLE IF NOT EXISTS cache (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      expires_at TEXT
+    )`
+  ).run();
+
+  await addMissingColumns(env, "queue", QUEUE_COLUMN_DEFS);
+  await addMissingColumns(env, "cache", CACHE_COLUMN_DEFS);
+
+  await env.DB.prepare(
+    `UPDATE queue
+     SET sender_id = COALESCE(sender_id, CASE
+           WHEN json_valid(payload) THEN
+             CASE WHEN json_type(payload, '$.message.from.id') IN ('integer', 'real')
+                  THEN CAST(json_extract(payload, '$.message.from.id') AS INTEGER) END
+         END),
+         chat_type = COALESCE(chat_type, CASE
+           WHEN json_valid(payload) THEN
+             CASE WHEN json_type(payload, '$.message.chat.type') = 'text'
+                  THEN json_extract(payload, '$.message.chat.type') END
+         END)
+     WHERE sender_id IS NULL OR chat_type IS NULL`
+  ).run();
+
+  for (const sql of [
+    "CREATE INDEX IF NOT EXISTS idx_queue_claim ON queue(status, next_attempt_at, update_id)",
+    "CREATE INDEX IF NOT EXISTS idx_queue_lease ON queue(status, lease_expires_at)",
+    "CREATE INDEX IF NOT EXISTS idx_outbound_due ON outbound(status, next_attempt_at)",
+    "CREATE INDEX IF NOT EXISTS idx_outbound_supersede ON outbound(supersede_key, status)",
+  ]) {
+    await env.DB.prepare(sql).run();
+  }
+
+  await setSetting(env, "db_schema_version", String(API_SCHEMA_VERSION));
 }
 
 export default {
@@ -64,7 +238,7 @@ export default {
         return new Response("ok");
       }
 
-      await ensureTable(env);
+      await ensureSchema(env);
       const existing = await env.DB.prepare("SELECT update_id FROM queue WHERE update_id = ?")
         .bind(update.update_id).first();
       if (existing) return new Response("ok");
@@ -123,7 +297,7 @@ export default {
     if (!authed) return new Response("forbidden", { status: 403 });
 
     if (req.method === "POST" && url.pathname === "/setup") {
-      await ensureTable(env);
+      await ensureSchema(env);
       const result = await tg(env, "setWebhook", {
         url: `${url.origin}/telegram`,
         secret_token: env.WEBHOOK_SECRET,
@@ -137,7 +311,7 @@ export default {
       return Response.json(result);
     }
     if (req.method === "GET" && url.pathname === "/queue") {
-      await ensureTable(env);
+      await ensureSchema(env);
       const { results } = await env.DB.prepare(
         "SELECT update_id, payload, ack_message_id, received_at FROM queue ORDER BY update_id ASC LIMIT 100"
       ).all();
@@ -150,7 +324,7 @@ export default {
       return Response.json({ items });
     }
     if (req.method === "POST" && url.pathname === "/cache") {
-      await ensureTable(env);
+      await ensureSchema(env);
       const { key, text, reply_markup } = await req.json().catch(() => ({}));
       if (!/^[a-z0-9_-]{1,40}$/.test(key || "") || typeof text !== "string") {
         return Response.json({ ok: false, error: "key and text required" }, { status: 400 });
@@ -161,7 +335,7 @@ export default {
       return Response.json({ ok: true });
     }
     if (req.method === "POST" && url.pathname === "/ack") {
-      await ensureTable(env);
+      await ensureSchema(env);
       const { keys = [] } = await req.json().catch(() => ({}));
       const ids = keys.map(k => Number(String(k).replace(/^u:/, ""))).filter(Number.isInteger);
       for (const id of ids) {
@@ -172,4 +346,6 @@ export default {
 
     return new Response("not found", { status: 404 });
   },
+
+  async scheduled(event, env, ctx) {},
 };
