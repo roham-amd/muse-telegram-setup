@@ -267,6 +267,17 @@ function outboundItemJson(row) {
   };
 }
 
+function actionJson(row) {
+  return {
+    update_id: row.update_id,
+    action_key: row.action_key,
+    status: row.status,
+    detail: row.detail ?? null,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  };
+}
+
 function validateOutboundBody(body, env) {
   const key = body.idempotency_key;
   if (typeof key !== "string" || key.length === 0 || key.length > 200) {
@@ -292,6 +303,9 @@ function validateOutboundBody(body, env) {
       return { ok: false, code: "invalid_correlation_id", message: "correlation_id must be a string" };
     }
     correlationId = body.correlation_id;
+  } else {
+    const match = /^u:([1-9]\d*):/.exec(key);
+    if (match) correlationId = `u:${match[1]}`;
   }
   let chatIdRaw = body.chat_id;
   if (chatIdRaw === undefined || chatIdRaw === null) chatIdRaw = env.OWNER_ID;
@@ -1126,6 +1140,85 @@ export async function runMaintenance(env) {
   await purgeRetention(env, nowIso, nowMs, { retentionDays, deadRetentionDays });
 }
 
+async function buildTrace(env, updateId) {
+  const key = `u:${updateId}`;
+  const queueRow = await env.DB.prepare(
+    "SELECT * FROM queue WHERE update_id = ?"
+  ).bind(updateId).first();
+  const outboundRows = await env.DB.prepare(
+    `SELECT * FROM outbound
+     WHERE correlation_id = ? OR idempotency_key LIKE ?
+     ORDER BY created_at ASC, id ASC
+     LIMIT 200`
+  ).bind(key, `${key}:%`).all();
+  const actionRows = await env.DB.prepare(
+    `SELECT * FROM actions
+     WHERE update_id = ?
+     ORDER BY updated_at ASC, action_key ASC
+     LIMIT 200`
+  ).bind(updateId).all();
+
+  const timeline = [];
+  const add = (at, event, detail) => {
+    if (typeof at !== "string" || at.length === 0) return;
+    const entry = { at, event };
+    if (detail !== undefined && detail !== null) entry.detail = detail;
+    timeline.push(entry);
+  };
+  if (queueRow) {
+    add(queueRow.received_at, "received", key);
+    add(queueRow.wake_at, "woken", key);
+    add(queueRow.first_claimed_at, "first_claimed", key);
+    add(queueRow.claimed_at, "claimed", key);
+    add(queueRow.stale_notified_at, "stale_notified", key);
+    add(queueRow.acked_at, "acked", key);
+    add(queueRow.dead_at, "dead", key);
+    add(queueRow.dead_notified_at, "dead_notified", key);
+  }
+  const outboundItems = (outboundRows.results ?? []).map(row => {
+    const item = outboundItemJson(row);
+    add(row.created_at, "outbound_created", row.idempotency_key);
+    add(row.claimed_at, "outbound_claimed", row.idempotency_key);
+    add(row.delivered_at, "outbound_delivered", row.idempotency_key);
+    add(row.dead_at, "outbound_dead", row.idempotency_key);
+    add(row.discarded_at, "outbound_discarded", row.idempotency_key);
+    if (row.status === "uncertain") add(row.updated_at, "outbound_uncertain", row.idempotency_key);
+    return item;
+  });
+  const actionItems = (actionRows.results ?? []).map(row => {
+    add(row.updated_at, `action_${row.status}`, row.action_key);
+    return actionJson(row);
+  });
+  timeline.sort((a, b) => {
+    const diff = Date.parse(a.at) - Date.parse(b.at);
+    return diff !== 0 && Number.isFinite(diff) ? diff : a.at.localeCompare(b.at);
+  });
+  return {
+    queue: queueRow ? {
+      key,
+      update_id: queueRow.update_id,
+      update: parseJsonOrNull(queueRow.payload),
+      ack_message_id: queueRow.ack_message_id ?? null,
+      received_at: queueRow.received_at,
+      status: queueRow.status,
+      attempts: queueRow.attempts,
+      claimed_at: queueRow.claimed_at ?? null,
+      first_claimed_at: queueRow.first_claimed_at ?? null,
+      lease_expires_at: queueRow.lease_expires_at ?? null,
+      next_attempt_at: queueRow.next_attempt_at ?? null,
+      last_error: parseJsonOrNull(queueRow.last_error),
+      acked_at: queueRow.acked_at ?? null,
+      dead_at: queueRow.dead_at ?? null,
+      stale_notified_at: queueRow.stale_notified_at ?? null,
+      dead_notified_at: queueRow.dead_notified_at ?? null,
+      wake_at: queueRow.wake_at ?? null,
+    } : null,
+    outbound: outboundItems,
+    actions: actionItems,
+    timeline,
+  };
+}
+
 async function buildStatus(env) {
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
@@ -1530,6 +1623,111 @@ export default {
       await deleteSetting(env, "wake_key_hash");
       await deleteSetting(env, "wake_key_updated_at");
       return Response.json({ schema_version: API_SCHEMA_VERSION, ok: true });
+    }
+    if (req.method === "POST" && url.pathname === "/renew") {
+      await ensureSchema(env);
+      const parsedBody = await readJsonObjectBody(req);
+      if (!parsedBody.ok) return apiError(400, "invalid_body", "request body must be a JSON object");
+      const body = parsedBody.body;
+      if (typeof body.claim_token !== "string" || body.claim_token.length === 0) {
+        return apiError(400, "invalid_claim_token", "claim_token is required");
+      }
+      let entries = null;
+      if (body.keys !== undefined) {
+        if (!Array.isArray(body.keys) || body.keys.length < 1 || body.keys.length > 100) {
+          return apiError(400, "invalid_keys", "keys must be an array of 1-100 keys");
+        }
+        entries = buildQueueKeyEntries(body.keys);
+      }
+      const { claimLeaseSeconds } = cfg(env);
+      const leaseExpiresAt = new Date(Date.now() + claimLeaseSeconds * 1000).toISOString();
+      if (entries === null) {
+        const updated = await env.DB.prepare(
+          `UPDATE queue SET lease_expires_at = ?
+           WHERE update_id IN (
+             SELECT update_id FROM queue
+             WHERE status = 'claimed' AND claim_token = ?
+             ORDER BY update_id ASC LIMIT 100
+           )
+           RETURNING update_id`
+        ).bind(leaseExpiresAt, body.claim_token).all();
+        const renewed = (updated.results ?? [])
+          .map(r => r.update_id)
+          .sort((a, b) => a - b)
+          .map(id => `u:${id}`);
+        return Response.json({
+          schema_version: API_SCHEMA_VERSION,
+          ok: true,
+          lease_expires_at: leaseExpiresAt,
+          renewed,
+          rejected: [],
+        });
+      }
+      const validIds = entries.filter(e => e.valid).map(e => e.id);
+      let rowsById = new Map();
+      if (validIds.length > 0) {
+        const selected = await env.DB.prepare(
+          `SELECT update_id, status, claim_token FROM queue
+           WHERE update_id IN (SELECT value FROM json_each(?))`
+        ).bind(JSON.stringify(validIds)).all();
+        rowsById = new Map((selected.results ?? []).map(r => [r.update_id, r]));
+      }
+      const reasons = new Map();
+      const renewableIds = [];
+      for (const entry of entries) {
+        if (!entry.valid) {
+          reasons.set(entry.key, { reason: entry.reason, status: null });
+          continue;
+        }
+        const row = rowsById.get(entry.id);
+        if (!row) reasons.set(entry.key, { reason: "not_found", status: null });
+        else if (row.status === "claimed" && row.claim_token === body.claim_token) renewableIds.push(entry.id);
+        else if (row.status === "claimed") reasons.set(entry.key, { reason: "wrong_lease", status: row.status });
+        else reasons.set(entry.key, { reason: "invalid_transition", status: row.status });
+      }
+      let renewedIds = new Set();
+      if (renewableIds.length > 0) {
+        const updated = await env.DB.prepare(
+          `UPDATE queue SET lease_expires_at = ?
+           WHERE update_id IN (SELECT value FROM json_each(?))
+             AND status = 'claimed' AND claim_token = ?
+           RETURNING update_id`
+        ).bind(leaseExpiresAt, JSON.stringify(renewableIds), body.claim_token).all();
+        renewedIds = new Set((updated.results ?? []).map(r => r.update_id));
+      }
+      const renewed = [];
+      const rejected = [];
+      for (const entry of entries) {
+        if (entry.valid && renewableIds.includes(entry.id) && renewedIds.has(entry.id)) {
+          renewed.push(entry.key);
+          continue;
+        }
+        const reason = reasons.get(entry.key) ?? { reason: "wrong_lease", status: "claimed" };
+        rejected.push({ key: entry.key, reason: reason.reason, status: reason.status });
+      }
+      return Response.json({
+        schema_version: API_SCHEMA_VERSION,
+        ok: true,
+        lease_expires_at: leaseExpiresAt,
+        renewed,
+        rejected,
+      });
+    }
+    if (req.method === "GET" && url.pathname === "/trace") {
+      await ensureSchema(env);
+      const rawKey = url.searchParams.get("key");
+      const match = /^u:([1-9]\d*)$/.exec(rawKey ?? "");
+      const updateId = match ? Number(match[1]) : NaN;
+      if (!match || !Number.isSafeInteger(updateId)) {
+        return apiError(400, "invalid_key", "key must be u:<update_id>");
+      }
+      const trace = await buildTrace(env, updateId);
+      return Response.json({
+        schema_version: API_SCHEMA_VERSION,
+        ok: true,
+        key: rawKey,
+        ...trace,
+      });
     }
     if (req.method === "POST" && url.pathname === "/setup") {
       await ensureSchema(env);

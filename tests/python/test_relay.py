@@ -86,7 +86,7 @@ class RelayCliTests(unittest.TestCase):
         details = request_details(opener.requests[0])
         self.assertEqual(details["url"], "https://YOUR_WORKER_HOST" + expected_url)
         self.assertEqual(details["method"], expected_method)
-        self.assertEqual(details["headers"]["user-agent"], "Muse-Telegram-Relay/1.1")
+        self.assertEqual(details["headers"]["user-agent"], "Muse-Telegram-Relay/1.2")
         self.assertEqual(details["headers"]["content-type"], "application/json")
         self.assertEqual(details["headers"]["authorization"], "Bearer hsurr:test")
         self.assertEqual(details["body"], expected_body)
@@ -209,6 +209,30 @@ class RelayCliTests(unittest.TestCase):
             None,
         )
 
+    def test_trace_url_encodes_key(self):
+        self.assert_single_request(
+            ["trace", "u:7"],
+            "/trace?key=u%3A7",
+            "GET",
+            None,
+        )
+
+    def test_renew_with_keys(self):
+        self.assert_single_request(
+            ["renew", "--token", "tok", "u:1", "u:2"],
+            "/renew",
+            "POST",
+            {"claim_token": "tok", "keys": ["u:1", "u:2"]},
+        )
+
+    def test_renew_without_keys_omits_keys(self):
+        self.assert_single_request(
+            ["renew", "--token", "tok"],
+            "/renew",
+            "POST",
+            {"claim_token": "tok"},
+        )
+
     def test_queue_still_works(self):
         self.assert_single_request(["queue"], "/queue", "GET", None)
 
@@ -226,7 +250,7 @@ class RelayCliTests(unittest.TestCase):
         details = request_details(opener.requests[0])
         self.assertEqual(details["url"], "https://YOUR_WORKER_HOST/wake-key")
         self.assertEqual(details["method"], "POST")
-        self.assertEqual(details["headers"]["user-agent"], "Muse-Telegram-Relay/1.1")
+        self.assertEqual(details["headers"]["user-agent"], "Muse-Telegram-Relay/1.2")
         self.assertEqual(details["headers"]["content-type"], "application/json")
         self.assertEqual(details["headers"]["authorization"], "Bearer hsurr:test")
         self.assertEqual(details["body"], {"hash": expected_hash})

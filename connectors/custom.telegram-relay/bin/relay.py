@@ -14,7 +14,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 def request(method, path, payload=None):
     data = json.dumps(payload).encode() if payload is not None else None
     req = urllib.request.Request(BASE + path, data=data, method=method,
-                                 headers={"content-type": "application/json", "user-agent": "Muse-Telegram-Relay/1.1"})
+                                 headers={"content-type": "application/json", "user-agent": "Muse-Telegram-Relay/1.2"})
     add_surrogate_to_request(req, "custom.telegram-relay", allowed_hosts=[HOST])
     try:
         with urllib.request.build_opener(NoRedirect()).open(req, timeout=30) as response:
@@ -69,6 +69,11 @@ def main():
     fail.add_argument("--error", required=True)
     fail.add_argument("keys", nargs="+")
     sub.add_parser("status")
+    trace = sub.add_parser("trace")
+    trace.add_argument("key")
+    renew = sub.add_parser("renew")
+    renew.add_argument("--token", required=True)
+    renew.add_argument("keys", nargs="*")
     cache = sub.add_parser("cache")
     cache.add_argument("key")
     cache.add_argument("--text", required=True)
@@ -111,6 +116,13 @@ def main():
         request("POST", "/fail", {"keys": args.keys, "claim_token": args.token, "error": error})
     elif args.command == "status":
         request("GET", "/status")
+    elif args.command == "trace":
+        request("GET", "/trace?key=" + urllib.parse.quote(args.key))
+    elif args.command == "renew":
+        payload = {"claim_token": args.token}
+        if args.keys:
+            payload["keys"] = args.keys
+        request("POST", "/renew", payload)
     elif args.command == "cache":
         payload = {"key": args.key, "text": args.text}
         if args.reply_markup is not None:
