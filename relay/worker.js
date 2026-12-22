@@ -123,6 +123,9 @@ function chatOf(u) {
 }
 
 const API_SCHEMA_VERSION = 1;
+const WORKER_VERSION = "1.2.0";
+const CRON_STALE_AFTER_SECONDS = 180;
+const ACTION_STATUSES = new Set(["started", "succeeded", "failed", "unknown"]);
 
 const DEFAULTS = {
   CLAIM_LEASE_SECONDS: 1800,
@@ -604,8 +607,9 @@ export async function reapExpiredQueueLeases(env, nowIso = new Date().toISOStrin
 export async function claimQueueRows(env, { limit, nowIso, claimToken, leaseExpiresAt, maxAttempts, extraWhere = "", extraParams = [] }) {
   const { results } = await env.DB.prepare(
     `UPDATE queue
-     SET status = 'claimed', claim_token = ?, claimed_at = ?, lease_expires_at = ?,
-         attempts = attempts + 1, next_attempt_at = NULL
+     SET status = 'claimed', claim_token = ?, claimed_at = ?,
+         first_claimed_at = COALESCE(first_claimed_at, ?),
+         lease_expires_at = ?, attempts = attempts + 1, next_attempt_at = NULL
      WHERE update_id IN (
        SELECT update_id FROM queue
        WHERE status = 'pending' AND attempts < ?
@@ -615,7 +619,7 @@ export async function claimQueueRows(env, { limit, nowIso, claimToken, leaseExpi
        LIMIT ?
      )
      RETURNING update_id, payload, ack_message_id, received_at, status, attempts, claimed_at, lease_expires_at`
-  ).bind(claimToken, nowIso, leaseExpiresAt, maxAttempts, nowIso, ...extraParams, limit).all();
+  ).bind(claimToken, nowIso, nowIso, leaseExpiresAt, maxAttempts, nowIso, ...extraParams, limit).all();
   return (results ?? []).slice().sort((a, b) => a.update_id - b.update_id);
 }
 
@@ -714,6 +718,7 @@ const QUEUE_COLUMN_DEFS = [
   ["status", "TEXT NOT NULL DEFAULT 'pending'"],
   ["claim_token", "TEXT"],
   ["claimed_at", "TEXT"],
+  ["first_claimed_at", "TEXT"],
   ["lease_expires_at", "TEXT"],
   ["attempts", "INTEGER NOT NULL DEFAULT 0"],
   ["next_attempt_at", "TEXT"],
@@ -731,6 +736,34 @@ const QUEUE_COLUMN_DEFS = [
 const CACHE_COLUMN_DEFS = [
   ["expires_at", "TEXT"],
 ];
+
+const OUTBOUND_V12_COLUMN_DEFS = [
+  ["recovery_notified_at", "TEXT"],
+  ["scheduled_for", "TEXT"],
+  ["discarded_at", "TEXT"],
+];
+
+async function migrateV12(env) {
+  await addMissingColumns(env, "queue", [["first_claimed_at", "TEXT"]]);
+  await addMissingColumns(env, "outbound", OUTBOUND_V12_COLUMN_DEFS);
+  await env.DB.prepare(
+    `CREATE TABLE IF NOT EXISTS actions (
+      update_id INTEGER NOT NULL,
+      action_key TEXT NOT NULL,
+      status TEXT NOT NULL,
+      detail TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (update_id, action_key)
+    )`
+  ).run();
+  await env.DB.prepare(
+    "CREATE INDEX IF NOT EXISTS idx_actions_update ON actions(update_id, updated_at)"
+  ).run();
+  await env.DB.prepare(
+    "CREATE INDEX IF NOT EXISTS idx_actions_status ON actions(status)"
+  ).run();
+}
 
 async function addMissingColumns(env, table, defs) {
   const info = await env.DB.prepare(`PRAGMA table_info(${table})`).all();
@@ -751,7 +784,7 @@ export async function ensureSchema(env) {
     "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)"
   ).run();
   const markerRows = await env.DB.prepare(
-    "SELECT key, value FROM settings WHERE key IN ('db_schema_version', 'queue_dead_at_v1')"
+    "SELECT key, value FROM settings WHERE key IN ('db_schema_version', 'queue_dead_at_v1', 'relay_v12_ready')"
   ).all();
   const markers = new Map((markerRows.results ?? []).map(r => [r.key, r.value]));
   if (markers.get("db_schema_version") === String(API_SCHEMA_VERSION)) {
@@ -759,6 +792,10 @@ export async function ensureSchema(env) {
     if (markers.get("queue_dead_at_v1") !== "1") {
       await addMissingColumns(env, "queue", [["dead_at", "TEXT"]]);
       await setSetting(env, "queue_dead_at_v1", "1");
+    }
+    if (markers.get("relay_v12_ready") !== "1") {
+      await migrateV12(env);
+      await setSetting(env, "relay_v12_ready", "1");
     }
     return;
   }
@@ -772,6 +809,7 @@ export async function ensureSchema(env) {
       status TEXT NOT NULL DEFAULT 'pending',
       claim_token TEXT,
       claimed_at TEXT,
+      first_claimed_at TEXT,
       lease_expires_at TEXT,
       attempts INTEGER NOT NULL DEFAULT 0,
       next_attempt_at TEXT,
@@ -818,7 +856,10 @@ export async function ensureSchema(env) {
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
       delivered_at TEXT,
-      dead_at TEXT
+      dead_at TEXT,
+      recovery_notified_at TEXT,
+      scheduled_for TEXT,
+      discarded_at TEXT
     )`
   ).run();
 
@@ -833,6 +874,7 @@ export async function ensureSchema(env) {
 
   await addMissingColumns(env, "queue", QUEUE_COLUMN_DEFS);
   await addMissingColumns(env, "cache", CACHE_COLUMN_DEFS);
+  await migrateV12(env);
 
   await env.DB.prepare(
     `UPDATE queue
@@ -860,6 +902,7 @@ export async function ensureSchema(env) {
 
   await setSetting(env, "db_schema_version", String(API_SCHEMA_VERSION));
   await setSetting(env, "queue_dead_at_v1", "1");
+  await setSetting(env, "relay_v12_ready", "1");
 }
 
 const SWEEPER_STALE_TEXT = "⏳ Still working on this — Muse hasn't finished yet. I'll update this card when it does.";
@@ -1071,6 +1114,7 @@ export async function runMaintenance(env) {
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
   const { staleAfterSeconds, retentionDays, deadRetentionDays } = cfg(env);
+  await setSetting(env, "cron_last_run_at", nowIso, nowIso);
   await reapExpiredQueueLeases(env, nowIso);
   await reapExpiredOutboundLeases(env, nowIso, nowMs);
   await deliverDueOutbound(env, nowIso, MAINTENANCE_DELIVERY_LIMIT);
@@ -1087,8 +1131,8 @@ async function buildStatus(env) {
   const nowIso = new Date(nowMs).toISOString();
 
   const settingsRows = await env.DB.prepare(
-    "SELECT key, value, updated_at FROM settings WHERE key IN (?, ?, ?)"
-  ).bind("paused", "paused_since", "wake_key_hash").all();
+    "SELECT key, value, updated_at FROM settings WHERE key IN (?, ?, ?, ?)"
+  ).bind("paused", "paused_since", "wake_key_hash", "cron_last_run_at").all();
   const settings = new Map((settingsRows.results ?? []).map(r => [r.key, r]));
   const paused = settings.get("paused")?.value === "1";
   const pausedSince = paused
@@ -1096,6 +1140,12 @@ async function buildStatus(env) {
     : null;
   const wakeKeyHash = settings.get("wake_key_hash")?.value;
   const keyRegistered = typeof wakeKeyHash === "string" && wakeKeyHash.length > 0;
+  const cronLastRunAt = settings.get("cron_last_run_at")?.value ?? null;
+  const cronLastMs = cronLastRunAt ? Date.parse(cronLastRunAt) : NaN;
+  const cronAgeSeconds = Number.isFinite(cronLastMs)
+    ? Math.max(0, Math.floor((nowMs - cronLastMs) / 1000))
+    : null;
+  const cronStale = cronAgeSeconds === null || cronAgeSeconds > CRON_STALE_AFTER_SECONDS;
 
   const queueRow = await env.DB.prepare(
     `SELECT
@@ -1105,13 +1155,23 @@ async function buildStatus(env) {
        COALESCE(SUM(CASE WHEN status = 'done' THEN 1 ELSE 0 END), 0) AS done_retained,
        MIN(CASE WHEN status = 'pending' THEN received_at END) AS oldest_pending_at,
        COALESCE(SUM(CASE WHEN status = 'pending' AND next_attempt_at IS NOT NULL AND next_attempt_at <= ? THEN 1 ELSE 0 END), 0) AS due_retries,
-       COALESCE(SUM(CASE WHEN stale_notified_at IS NOT NULL THEN 1 ELSE 0 END), 0) AS stale_notified
+       COALESCE(SUM(CASE WHEN stale_notified_at IS NOT NULL THEN 1 ELSE 0 END), 0) AS stale_notified,
+       COALESCE(SUM(CASE WHEN first_claimed_at IS NOT NULL AND received_at IS NOT NULL THEN 1 ELSE 0 END), 0) AS pickup_samples,
+       AVG(CASE WHEN first_claimed_at IS NOT NULL AND received_at IS NOT NULL
+                THEN MAX(0.0, (julianday(first_claimed_at) - julianday(received_at)) * 86400.0) END) AS avg_pickup_seconds,
+       MAX(CASE WHEN first_claimed_at IS NOT NULL AND received_at IS NOT NULL
+                THEN MAX(0.0, (julianday(first_claimed_at) - julianday(received_at)) * 86400.0) END) AS max_pickup_seconds
      FROM queue`
   ).bind(nowIso).first();
   const oldestMs = queueRow?.oldest_pending_at ? Date.parse(queueRow.oldest_pending_at) : NaN;
   const oldestPendingAge = Number.isFinite(oldestMs)
     ? Math.max(0, Math.floor((nowMs - oldestMs) / 1000))
     : null;
+  const pickupSamples = Number(queueRow?.pickup_samples ?? 0);
+  const roundSeconds = (value) => {
+    const n = Number(value);
+    return Number.isFinite(n) ? Math.round(n * 1000) / 1000 : null;
+  };
 
   const queueDead = await env.DB.prepare(
     `SELECT update_id, dead_at, last_error, attempts FROM queue
@@ -1142,9 +1202,21 @@ async function buildStatus(env) {
        COALESCE(SUM(CASE WHEN status = 'delivered' THEN 1 ELSE 0 END), 0) AS delivered,
        COALESCE(SUM(CASE WHEN status = 'dead' THEN 1 ELSE 0 END), 0) AS dead,
        COALESCE(SUM(CASE WHEN status = 'superseded' THEN 1 ELSE 0 END), 0) AS superseded,
-       COALESCE(SUM(CASE WHEN status = 'uncertain' THEN 1 ELSE 0 END), 0) AS uncertain
+       COALESCE(SUM(CASE WHEN status = 'uncertain' THEN 1 ELSE 0 END), 0) AS uncertain,
+       COALESCE(SUM(CASE WHEN status = 'discarded' THEN 1 ELSE 0 END), 0) AS discarded,
+       COALESCE(SUM(CASE WHEN status = 'pending' AND next_attempt_at IS NOT NULL AND next_attempt_at <= ? THEN 1 ELSE 0 END), 0) AS due_retries
      FROM outbound`
-  ).first();
+  ).bind(nowIso).first();
+
+  const actionRows = await env.DB.prepare(
+    "SELECT status, COUNT(*) AS c FROM actions GROUP BY status"
+  ).all();
+  const actionCounts = { started: 0, succeeded: 0, failed: 0, unknown: 0 };
+  for (const row of actionRows.results ?? []) {
+    if (Object.prototype.hasOwnProperty.call(actionCounts, row.status)) {
+      actionCounts[row.status] = Number(row.c ?? 0);
+    }
+  }
 
   const outboundDead = await env.DB.prepare(
     `SELECT idempotency_key, dead_at, error, attempts FROM outbound
@@ -1172,6 +1244,7 @@ async function buildStatus(env) {
 
   return {
     schema_version: API_SCHEMA_VERSION,
+    worker_version: WORKER_VERSION,
     ok: true,
     now: nowIso,
     queue: {
@@ -1182,6 +1255,11 @@ async function buildStatus(env) {
       oldest_pending_age_seconds: oldestPendingAge,
       due_retries: Number(queueRow?.due_retries ?? 0),
       stale_notified: Number(queueRow?.stale_notified ?? 0),
+      pickup_latency_seconds: {
+        avg: pickupSamples > 0 ? roundSeconds(queueRow?.avg_pickup_seconds) : null,
+        max: pickupSamples > 0 ? roundSeconds(queueRow?.max_pickup_seconds) : null,
+        samples: pickupSamples,
+      },
       dead_items: queueDeadItems,
     },
     pause: {
@@ -1195,8 +1273,11 @@ async function buildStatus(env) {
       dead: Number(outboundRow?.dead ?? 0),
       superseded: Number(outboundRow?.superseded ?? 0),
       uncertain: Number(outboundRow?.uncertain ?? 0),
+      discarded: Number(outboundRow?.discarded ?? 0),
+      due_retries: Number(outboundRow?.due_retries ?? 0),
       dead_items: outboundDeadItems,
     },
+    actions: actionCounts,
     cache: {
       keys: Number(cacheRow?.keys ?? 0),
       expired: Number(cacheRow?.expired ?? 0),
@@ -1204,6 +1285,11 @@ async function buildStatus(env) {
     wake: {
       key_registered: keyRegistered,
       last_wake_at: wakeRow?.last_wake_at ?? null,
+    },
+    cron: {
+      last_run_at: cronLastRunAt,
+      age_seconds: cronAgeSeconds,
+      stale: cronStale,
     },
   };
 }
@@ -1213,7 +1299,12 @@ export default {
     const url = new URL(req.url);
 
     if (req.method === "GET" && url.pathname === "/health") {
-      return Response.json({ ok: true, service: "muse-telegram-relay", schema_version: API_SCHEMA_VERSION });
+      return Response.json({
+        ok: true,
+        service: "muse-telegram-relay",
+        schema_version: API_SCHEMA_VERSION,
+        worker_version: WORKER_VERSION,
+      });
     }
 
     // Telegram webhook: verify secret header before anything else.

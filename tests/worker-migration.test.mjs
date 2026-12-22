@@ -7,11 +7,36 @@ test("fresh schema has v1 tables, columns and version", async (t) => {
   const h = createHarness(); t.after(() => h.close());
   await h.ensureSchema();
   assert.equal((await h.query("SELECT value FROM settings WHERE key='db_schema_version'"))[0].value, "1");
+  assert.equal((await h.query("SELECT value FROM settings WHERE key='relay_v12_ready'"))[0].value, "1");
   const qcols = (await h.query("PRAGMA table_info(queue)")).map(r => r.name);
-  for (const c of ["status","claim_token","lease_expires_at","attempts","next_attempt_at","last_error","acked_at","stale_notified_at","dead_notified_at","wake_at","sender_id","chat_type","command"]) assert.ok(qcols.includes(c), c);
+  for (const c of ["status","claim_token","lease_expires_at","attempts","next_attempt_at","last_error","acked_at","stale_notified_at","dead_notified_at","wake_at","sender_id","chat_type","command","first_claimed_at"]) assert.ok(qcols.includes(c), c);
   const ocols = (await h.query("PRAGMA table_info(outbound)")).map(r => r.name);
-  for (const c of ["idempotency_key","outcome","origin","supersede_key","payload_ref","sha256","size","mime","caption","status","lease_expires_at"]) assert.ok(ocols.includes(c), c);
+  for (const c of ["idempotency_key","outcome","origin","supersede_key","payload_ref","sha256","size","mime","caption","status","lease_expires_at","scheduled_for","recovery_notified_at","discarded_at"]) assert.ok(ocols.includes(c), c);
   assert.ok((await h.query("PRAGMA table_info(cache)")).some(r => r.name === "expires_at"));
+  const acols = (await h.query("PRAGMA table_info(actions)")).map(r => r.name);
+  for (const c of ["update_id","action_key","status","detail","created_at","updated_at"]) assert.ok(acols.includes(c), c);
+});
+
+test("v1.1 database migrates in place to v1.2 and keeps rows", async (t) => {
+  const h = createHarness(); t.after(() => h.close());
+  h.exec("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)");
+  h.exec("CREATE TABLE queue (update_id INTEGER PRIMARY KEY, payload TEXT NOT NULL, ack_message_id INTEGER, received_at TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', claim_token TEXT, claimed_at TEXT, lease_expires_at TEXT, attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at TEXT, last_error TEXT, acked_at TEXT, dead_at TEXT, stale_notified_at TEXT, dead_notified_at TEXT, wake_at TEXT, sender_id INTEGER, chat_type TEXT, command TEXT)");
+  h.exec("CREATE TABLE outbound (id TEXT PRIMARY KEY, idempotency_key TEXT NOT NULL UNIQUE, correlation_id TEXT, type TEXT NOT NULL, chat_id TEXT, text TEXT, message_id INTEGER, parse_mode TEXT DEFAULT 'HTML', reply_markup TEXT, reply_to_message_id INTEGER, payload_ref TEXT, sha256 TEXT, size INTEGER, mime TEXT, caption TEXT, status TEXT NOT NULL DEFAULT 'pending', outcome TEXT, origin TEXT NOT NULL DEFAULT 'api', supersede_key TEXT, attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at TEXT, claim_token TEXT, claimed_at TEXT, lease_expires_at TEXT, error TEXT, telegram_message_id INTEGER, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, delivered_at TEXT, dead_at TEXT)");
+  h.exec("CREATE TABLE cache (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL, expires_at TEXT)");
+  h.exec("INSERT INTO settings VALUES ('db_schema_version','1','2026-01-01T00:00:00.000Z')");
+  h.exec("INSERT INTO settings VALUES ('queue_dead_at_v1','1','2026-01-01T00:00:00.000Z')");
+  h.exec("INSERT INTO queue (update_id, payload, received_at, status, attempts, sender_id, chat_type) VALUES (7, ?, '2026-01-01T00:00:00.000Z', 'pending', 0, 42, 'private')", JSON.stringify({ message: { text: "keep", from: { id: 42 }, chat: { id: 42, type: "private" } } }));
+  h.exec("INSERT INTO outbound (id, idempotency_key, type, chat_id, text, status, created_at, updated_at) VALUES ('o1','k1','text','42','keep','dead','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')");
+  await h.ensureSchema();
+  await h.ensureSchema(); // idempotent
+  assert.equal((await h.query("SELECT value FROM settings WHERE key='relay_v12_ready'"))[0].value, "1");
+  const qcols = (await h.query("PRAGMA table_info(queue)")).map(r => r.name);
+  assert.ok(qcols.includes("first_claimed_at"));
+  const ocols = (await h.query("PRAGMA table_info(outbound)")).map(r => r.name);
+  for (const c of ["scheduled_for","recovery_notified_at","discarded_at"]) assert.ok(ocols.includes(c), c);
+  assert.equal((await h.query("SELECT status FROM queue WHERE update_id=7"))[0].status, "pending");
+  assert.equal((await h.query("SELECT status FROM outbound WHERE id='o1'"))[0].status, "dead");
+  assert.equal((await h.query("SELECT COUNT(*) n FROM actions"))[0].n, 0);
 });
 
 test("legacy v1 database migrates in place and migration is idempotent", async (t) => {

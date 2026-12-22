@@ -173,6 +173,7 @@ test("wake-check requires a stored hash and matching raw key and keeps /health u
   const healthData = await health.json();
   assert.equal(healthData.ok, true);
   assert.equal(healthData.schema_version, 1);
+  assert.equal(healthData.worker_version, "1.2.0");
 });
 
 test("wake-check ignores claimed, backoff, exhausted, done, dead, and recently woken rows", async (t) => {
