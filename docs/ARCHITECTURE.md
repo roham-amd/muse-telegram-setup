@@ -531,7 +531,7 @@ Honest expectations; the Worker cannot shorten Muse's own wake/trigger time.
 | --- | --- | --- |
 | Webhook → immediate ack / cached screen | < 1 s | Worker inline. |
 | Message → Muse pickup (no hook) | 0–60 s | One-minute scheduled run; default v1.1 mode. |
-| Message → Muse pickup (hook branch) | Conditional / pending Phase 0 measurement | 5 s hook poll plus Muse wake time; reported risk is a 3–4 minute wake delay. Not shipped in Phase 1. |
+| Message → Muse pickup (hook branch) | 21–106 s hook → done in Phase 0 (single wake 20.97 s; hook → start 8.40 s) | Conditional Phase 2 opt-in. 5 s hook poll plus Muse wake time; serial bursts raised hook → start up to 97.76 s, so Phase 2 adds burst damping. Not shipped in Phase 1. |
 | Agent thinking/tools | variable | The real bottleneck. |
 | Outbound text/edit delivery | < 1 s typical; retries on transient failure | Worker sends inline on POST `/outbound`; cron retries due items. |
 | Stale card notice | ~10 min | Sweeper, once per item (subject to the candidate cap); delivered on a subsequent cron run. |
@@ -560,23 +560,86 @@ for debugging: queue `received_at`, `claimed_at`, `acked_at`, `dead_at`,
 
 See [`SECURITY.md`](../SECURITY.md) for the full policy and reporting scope.
 
-## 12. Phase 0 hook spike and conditional Phase 2
+## 12. Phase 0 hook spike result and conditional Phase 2
 
-Status: **pending** — the Muse hook spike has not yet been recorded here.
+Status: **GO for Phase 2 (Tasks 14–15), conditional and opt-in.**
 
-Phase 0 is an optional, user-run spike: register a throwaway `hooks.add` script,
-confirm it runs without connector credentials but can read a private mode-600
-file, confirm a `wake` signal starts a worker that can use both connectors,
-and measure arrival → hook → agent start → reply latency (risk: reported 3–4
-minute wake delay). Go only if the hook reliably wakes and latency is
-acceptable or the saved agent runs are worth it; otherwise keep the one-minute
-job and skip Phase 2.
+### 12.1 Hook spike result
 
-Only on a go decision would Phase 2 add `POST /wake-key`, `DELETE /wake-key`,
-`POST /wake-check` (hash-only key, returns only wake true/false), an optional
-hook script template, a 15-minute backstop schedule, and the wake-key security
-exception. Those endpoints, the hook template, and the 15-minute schedule are
-**not part of v1.1 Phase 1** and are not active in the current Worker. The
-reserved `queue.wake_at` column and `/status.wake` diagnostic fields exist in
-the schema/status shape for that future work, but Phase 1 does not populate or
-expose wake endpoints.
+Phase 0 was run as a throwaway hook in Muse (5 real wakes). The hook was
+removed afterwards (`hooks.list` empty), along with the key, marker, and temp
+files; repo, jobs, connectors, and credentials were untouched.
+
+Runtime contract:
+
+- Hook scripts are bash (`set -euo pipefail`, source `$HATCH_HOOK_RUNTIME`),
+  run with cwd `/home/hatch/workspace`, `argc 0`, a stdin pipe (no documented
+  stdin payload), and `HATCH_*` environment variables.
+- The helper prints a blank line, then
+  `HATCH_HOOK_RESULT:{"decision":"silent|wake","reason":...,"payload":{...}}`
+  on stdout, and exits 0.
+- `hook_state_get` / `hook_state_set` persist JSON (writes are skipped on dry
+  runs); `disable_after_run` auto-disables the hook.
+- Lifecycle: `hooks.add({id,prompt,script,poll_interval_secs:5,script_timeout_secs:15})`
+  → `hooks.dry_run({id})` → `hooks.enable({id})`; `hooks.remove` and
+  `hooks.disable` are available.
+- `hooks.*` tools were available in the main Muse chat but not in the Telegram
+  poll scheduled worker, so hook registration must run from a Muse surface that
+  exposes `hooks.*`.
+
+Permissions:
+
+- The hook runs without connector credentials or secrets, but could read a
+  mode-600 private file (`~/workspace/telegram-bot/wake-spike.key`, length 64;
+  contents not logged).
+- A woken worker could use both connectors (`custom.telegram-bot` `getMe`,
+  `custom.telegram-relay` `queue`), read the Telegram skill, and read workspace
+  files.
+
+Latency (5 real wakes; hook fire → worker first action → done):
+
+| Sequence | Hook → worker start | Worker start → done | Total (hook → done) |
+| --- | --- | --- | --- |
+| 1 | 8.398 s | 12.575 s | 20.973 s |
+| 2 | 25.840 s | 6.297 s | 32.137 s |
+| 3 | 42.542 s | 13.449 s | 55.991 s |
+| 4 | 75.033 s | 10.763 s | 85.796 s |
+| 5 | 97.757 s | 8.420 s | 106.177 s |
+
+Summary: hook → start min/median/max 8.398 / 42.542 / 97.757 s; start → done
+6.297 / 10.763 / 13.449 s; hook → done 20.973 / 55.991 / 106.177 s. Detector
+script runtime was 44–54 ms live; a silent poll costs ~50 ms every 5 s
+(~17,280 runs/day, 17.28% of the free 100,000/day Worker request quota) with no
+agent/model turn when silent.
+
+Coalescing and risk:
+
+- No coalescing was observed: 5 wakes ran 5 full workers serially (done →
+  next-start gaps 9.877–24.044 s; first hook fire → last done 126.181 s).
+  Nothing in the API rate-limits wakes, so the detector must dedupe and wake
+  only on new work.
+- Hook-script HTTP reachability to the Worker was not tested in this spike and
+  must be verified when hook mode is enabled.
+
+### 12.2 Decision
+
+**GO for Phase 2 (Tasks 14–15), conditional and opt-in.** Hooks woke reliably
+(5/5), single-wake latency (hook → done 20.97 s, hook → start 8.40 s) beats the
+one-minute scheduled pickup, and silent polls avoid agent turns. Bursts
+serialize and degrade latency (max hook → start 97.76 s), so Phase 2 must:
+
+- add burst damping in the hook script (minimum wake interval using hook state
+  before calling `/wake-check`);
+- keep the one-minute scheduled job as the default unless hook mode is
+  explicitly enabled;
+- document that hook registration requires a `hooks.*`-capable Muse surface;
+- include hook-script HTTPS reachability verification in setup.
+
+No-go does not apply. Phase 2 (Tasks 14–15) will add `POST /wake-key`,
+`DELETE /wake-key`, `POST /wake-check` (hash-only key, returns only wake
+true/false), an optional hook script template, a 15-minute backstop schedule,
+and the wake-key security exception. Those endpoints, the hook template, and
+the 15-minute schedule are **not part of v1.1 Phase 1** and are not active in
+the current Worker. The reserved `queue.wake_at` column and `/status.wake`
+diagnostic fields exist in the schema/status shape for that future work, but
+Phase 1 does not populate or expose wake endpoints.
